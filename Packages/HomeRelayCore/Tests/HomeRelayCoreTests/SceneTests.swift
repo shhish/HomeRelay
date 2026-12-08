@@ -166,7 +166,7 @@ import Testing
         #expect(error.status == 502)
         #expect(error.code == "scene_edit_failed")
         #expect(error.message.contains("Applied: add active (active)."))
-        #expect(error.message.contains("Not applied: update on (on), remove brightness (brightness)."))
+        #expect(error.message.contains("Not applied: update on (on), remove brightness (brightness)"))
     }
     #expect(applied == ["active"])
 }

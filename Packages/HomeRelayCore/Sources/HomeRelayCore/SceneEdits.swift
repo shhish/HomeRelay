@@ -89,9 +89,11 @@ public enum SceneEdits {
 
     public static func failure(_ error: any Error, applied: [String], pending: [String]) -> APIError {
         let completed = applied.isEmpty ? "none" : applied.joined(separator: ", ")
+        let ns = error as NSError
+        // Lead with HomeKit's own error so a truncated log line still says why.
         return APIError(
             status: 502, code: "scene_edit_failed",
-            message: "Applied: \(completed). Not applied: \(pending.joined(separator: ", ")). HomeKit: \(error.localizedDescription)"
+            message: "HomeKit \(ns.domain) \(ns.code): \(error.localizedDescription). Failed at: \(pending.first ?? "?"). Applied: \(completed). Not applied: \(pending.joined(separator: ", "))"
         )
     }
 }
