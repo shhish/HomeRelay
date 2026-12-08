@@ -137,6 +137,24 @@ struct SSEReader {
         #expect(frame.id == "2")
     }
 
+    @Test(.timeLimit(.minutes(1))) func replaysAutomationChangesOnUnfilteredStreams() async throws {
+        let server = try await loggedServer()
+        let change = server.events.publish(HomeEvent(
+            type: "automation", home: "Demo Home", origin: "write", by: "ctl", cause: "routine:studio",
+            automationId: "AUTO-1", automation: "Studio lights", enabled: false
+        ))
+        server.events.publish(lamp(true))
+        server.events.log?.flush()
+
+        var reader = try await SSEReader(server, query: "?since=0")
+        let frame = try #require(try await reader.next())
+        #expect(frame.event == "automation")
+        #expect(try JSONDecoder().decode(HomeEvent.self, from: Data(frame.data.utf8)) == change)
+
+        var filtered = try await SSEReader(server, query: "?since=0&accessory=LAMP-1")
+        #expect(try await filtered.next()?.event == "characteristic")
+    }
+
     @Test func disconnectedClientsUnsubscribe() async throws {
         let server = try await loggedServer()
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(server.port)/api/v1/events")!)

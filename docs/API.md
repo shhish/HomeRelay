@@ -33,6 +33,8 @@ Wherever a path takes `{ref}`, use an id or a name:
 | PUT | `/characteristics/{id}` | control | Low-level write: `{"value": ...}` to one characteristic by id |
 | GET | `/scenes` | read | Scenes as the Home app shows them |
 | POST | `/scenes/{ref}/run` | control | Run a scene |
+| GET | `/automations?home=&enabled=true` | read | Apple Home automations with their triggers and actions |
+| POST | `/automations/{id}` | control | Set `{"enabled": false}` or `{"enabled": true}` and return the updated automation |
 | GET | `/events?accessory=ID,ID&since=SEQ` | read | Server-sent events stream of changes, resumable (see below) |
 | GET | `/events/stats?hours=24` | read | Event log size, position and event counts by type and origin over the window |
 | GET | `/states` | read | Virtual accessories ("States") and their values |
@@ -96,6 +98,77 @@ Categories include `lightbulb`, `outlet`, `switch`, `fan`, `thermostat`, `doorLo
 
 An unknown key returns `422` listing what the accessory can write.
 
+## Automations
+
+`GET /automations` lists every trigger that HomeKit exposes. Use `?home=` with a home id or name, `?enabled=true` for enabled automations or `?enabled=false` for disabled automations. The filters can be combined. An event trigger with an empty `events` array is included in the list.
+
+`POST /automations/{id}` takes the automation id from the list and a body such as `{"enabled": false}`. It requires a control token and returns one automation in the same shape as a list entry. `?home=` can narrow the lookup. An unknown id returns `404 not_found`. An invalid `enabled` filter or a body with missing, extra or non-boolean fields returns `400 bad_request`.
+
+```json
+[
+  {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "name": "Light the studio on motion",
+    "home": "Demo Home",
+    "enabled": true,
+    "lastFired": null,
+    "kind": "event",
+    "events": [
+      {
+        "type": "characteristic",
+        "characteristic": {
+          "id": "22222222-2222-4222-8222-222222222222",
+          "type": "motion",
+          "label": "Motion Detected",
+          "serviceId": "33333333-3333-4333-8333-333333333333",
+          "accessoryId": "44444444-4444-4444-8444-444444444444",
+          "accessory": "Studio Motion Sensor",
+          "room": "Studio"
+        },
+        "triggerValue": true
+      }
+    ],
+    "endEvents": [{"type": "duration", "duration": 300}],
+    "recurrences": [{"weekday": 2}, {"weekday": 3}],
+    "executeOnce": false,
+    "predicate": {
+      "type": "comparison", "operator": ">",
+      "left": {"type": "now"},
+      "right": {"type": "dateComponents", "value": {"hour": 17, "minute": 30}}
+    },
+    "actionSets": [
+      {
+        "id": "55555555-5555-4555-8555-555555555555",
+        "name": "Studio light",
+        "type": "triggerOwned",
+        "actions": [
+          {
+            "type": "characteristicWrite",
+            "characteristic": {
+              "id": "66666666-6666-4666-8666-666666666666",
+              "type": "on",
+              "label": "Power State",
+              "serviceId": "77777777-7777-4777-8777-777777777777",
+              "accessoryId": "88888888-8888-4888-8888-888888888888",
+              "accessory": "Studio Floor Lamp",
+              "room": "Studio"
+            },
+            "targetValue": true
+          }
+        ]
+      }
+    ]
+  }
+]
+```
+
+- `lastFired` is ISO 8601 when HomeKit supplies a value, otherwise `null`. `kind` is `event`, `timer` or `other`. Timers have an ISO 8601 `fireDate` and may include a `timeZone` identifier and a `recurrence` object such as `{"day": 1}`.
+- Event triggers have `events`, `recurrences` and `executeOnce`. `endEvents` are present when configured and describe when HomeKit restores the previous state. Date components use fields such as `hour`, `minute` and `weekday` (1 is Sunday). When set, a component object's `timeZone` is an object with an `identifier` field.
+- `characteristic` events use the same friendly characteristic types and value encoding as accessories. A missing `triggerValue` means any change. `buttonEvent` values are numeric (0 single press, 1 double press, 2 long press). For `thresholdRange`, an absent `min` or `max` leaves that side unbounded.
+- `significantTime` has a `significantEvent` of `sunrise` or `sunset` and an optional `offset` in date components. `calendar` has `dateComponents`. `duration` is measured in seconds. `presence` has a `userType` (`currentUser`, `homeUsers`, `customUsers`) and a `presenceType` (`everyEntry`, `everyExit`, `firstEntry`, `lastExit`). A `location` event includes `region` when HomeKit supplies it, with `identifier`, `notifyOnEntry` and `notifyOnExit` and, for a circular region, `latitude`, `longitude` and `radius` in metres. Other events appear as `{"type":"unknown","description":"…"}`.
+- `predicate` is present when HomeKit supplies a condition. `and`, `or` and `not` nodes have a `predicates` array. A `comparison` has an `operator` (`==`, `!=`, `<`, `<=`, `>`, `>=`) and `left` and `right` operands. Operands include `keyPath` (with `keyPath`), `constant`, `date`, `dateComponents` and `characteristic` (with `value`), `presence` (with event fields) and `now` (with optional additive `offset`). A `characteristic` condition pairs a `characteristic` reference with an `operator` and `value`. Conditions outside the structured form are returned as HomeKit's `predicateFormat` string.
+- Action set types are `wakeUp`, `sleep`, `homeArrival`, `homeDeparture`, `user` and `triggerOwned`. Unsupported actions appear as `{"type":"unknown"}`.
+
 ## Events
 
 `GET /events` keeps the connection open and sends [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html):
@@ -122,6 +195,7 @@ data: {"type":"homes","seq":4185,…}
 - `origin` says where a value came from: `notification` (the device reported it), `poll` (a re-read found a change), `write` or `scene` (HomeRelay set it, so `value` is what was requested; the device's own report follows as a `notification` if it sends one). Writes and scene runs also carry `by` (the token name) and, for scenes, `scene`. A notification repeating the previous value within 10 seconds is dropped as a duplicate, except button presses.
 - Send `X-HomeRelay-Cause: <id>` (up to 128 printable characters, no spaces) with a write or scene run, and the events it causes carry `cause: "<id>"`. A routine engine uses this to recognise its own actions.
 - `homes` means accessories, rooms or scenes changed; fetch `/snapshot` again.
+- `automation` carries `home`, `automationId`, `automation` (the name) and `enabled` when HomeRelay observes a change in enabled state. `origin` is `write` for an API change or `notification` for a HomeKit update. API changes can include `by` and `cause`. These events are available on streams without an `accessory` filter.
 - A `: keepalive` comment line arrives every 15 s. If 45 s pass with nothing, reconnect.
 - `?accessory=ID1,ID2` limits the stream to those accessories (ids only).
 - The connection closes after the stream ends; open a new one for other requests.

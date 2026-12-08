@@ -7,6 +7,27 @@ actor FakeHome: HomeBackend {
     var fanActive = 0
     var lockTarget = 1
     var ranScenes: [String] = []
+    private var automationList = [
+        AutomationDTO(
+            id: "AUTO-1", name: "Hall motion lights", home: "Home", enabled: true, kind: .event,
+            actionSets: [AutomationActionSetDTO(id: "SET-1", name: "Hall lights", type: "triggerOwned", actions: [])],
+            events: [AutomationEventDTO(
+                type: .characteristic,
+                characteristic: AutomationCharacteristicDTO(
+                    id: "C-MOTION", type: "motion", label: "Motion Detected", serviceId: "S-MOTION",
+                    accessoryId: "SENSOR-1", accessory: "Hall Motion Sensor", room: "Hall"
+                ), triggerValue: .bool(true)
+            )], recurrences: [], executeOnce: false
+        ),
+        AutomationDTO(
+            id: "AUTO-2", name: "Evening lamp", home: "Home", enabled: false, kind: .timer, actionSets: [],
+            fireDate: "2026-12-08T23:00:00.000Z", timeZone: "Etc/UTC", recurrence: DateComponents(day: 1)
+        ),
+        AutomationDTO(
+            id: "AUTO-3", name: "Workshop lights", home: "Workshop", enabled: false, kind: .event,
+            actionSets: [], events: [], recurrences: [], executeOnce: false
+        ),
+    ]
     /// Request context seen by the last write, as the real backend would label its events.
     var lastWriteContext: (caller: String?, cause: String?)?
     var ready = true
@@ -111,6 +132,28 @@ actor FakeHome: HomeBackend {
         let named = try RefResolver.resolve(ref, in: list.map { Named(id: $0.id, name: $0.name) }, kind: "scene")
         ranScenes.append(named.id)
         return list.first { $0.id == named.id }!
+    }
+
+    func automations(home: String?, enabled: Bool?) async throws -> [AutomationDTO] {
+        let name = try automationHomeName(home)
+        return automationList.filter { (name == nil || $0.home == name) && (enabled == nil || $0.enabled == enabled) }
+    }
+
+    func setAutomationEnabled(id: String, home: String?, enabled: Bool) async throws -> AutomationDTO {
+        let name = try automationHomeName(home)
+        guard let index = automationList.firstIndex(where: {
+            $0.id.caseInsensitiveCompare(id) == .orderedSame && (name == nil || $0.home == name)
+        }) else { throw APIError.notFound("No automation with id \(id)") }
+        lastWriteContext = (RequestContext.caller, RequestContext.cause)
+        automationList[index].enabled = enabled
+        return automationList[index]
+    }
+
+    private func automationHomeName(_ ref: String?) throws -> String? {
+        guard let ref else { return nil }
+        return try RefResolver.resolve(
+            ref, in: [Named(id: "HOME-1", name: "Home"), Named(id: "HOME-2", name: "Workshop")], kind: "home"
+        ).name
     }
 
     private func apply(_ write: PlannedWrite) {

@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import HomeKit
 import HomeRelayCore
@@ -12,6 +13,8 @@ final class HomeKitStore: NSObject, HomeBackend {
     private let pollInterval: Duration?
     private let sampleInterval: Duration
     private var homesLoaded = false
+    /// Last enabled state reported for each trigger. HomeKit also notifies for other trigger edits.
+    private var automationEnabled: [UUID: Bool] = [:]
     /// Characteristics with a notification request in flight.
     private var enabling: Set<UUID> = []
     private var attachTask: Task<Void, Never>?
@@ -162,6 +165,27 @@ final class HomeKitStore: NSObject, HomeBackend {
         }
         Log.info("Ran scene \(scene.name)")
         return SceneDTO(id: named.id, name: scene.name, home: h.name, kind: HomeKitNames.sceneKind(scene.actionSetType))
+    }
+
+    func automations(home: String?, enabled: Bool?) async throws -> [AutomationDTO] {
+        try await selectHomes(home).flatMap { home in
+            home.triggers.filter { enabled == nil || $0.isEnabled == enabled }.map { automationDTO($0, in: home) }
+        }
+    }
+
+    func setAutomationEnabled(id: String, home: String?, enabled: Bool) async throws -> AutomationDTO {
+        let homes = try await selectHomes(home)
+        guard let uuid = UUID(uuidString: id),
+              let targetHome = homes.first(where: { $0.triggers.contains { $0.uniqueIdentifier == uuid } }),
+              let trigger = targetHome.triggers.first(where: { $0.uniqueIdentifier == uuid }) else {
+            throw APIError.notFound("No automation with id \(id)")
+        }
+        if automationEnabled[uuid] == nil { automationEnabled[uuid] = trigger.isEnabled }
+        try await Self.withTimeout(Self.writeTimeout, "Updating '\(trigger.name)'") { @MainActor in
+            try await trigger.enable(enabled)
+            self.publishAutomationChange(trigger, in: targetHome, origin: "write")
+        }
+        return automationDTO(trigger, in: targetHome)
     }
 
     /// HomeKit metadata for history: how to summarise each characteristic.
@@ -372,6 +396,18 @@ final class HomeKitStore: NSObject, HomeBackend {
         events.publish(HomeEvent(type: "homes", home: home?.name, accessoryId: accessory?.uniqueIdentifier.uuidString, accessory: accessory?.name))
     }
 
+    private func publishAutomationChange(_ trigger: HMTrigger, in home: HMHome, origin: String) {
+        let id = trigger.uniqueIdentifier
+        let enabled = trigger.isEnabled
+        guard let previous = automationEnabled.updateValue(enabled, forKey: id), previous != enabled else { return }
+        let fromRequest = origin == "write"
+        events.publish(HomeEvent(
+            type: "automation", home: home.name, origin: origin,
+            by: fromRequest ? RequestContext.caller : nil, cause: fromRequest ? RequestContext.cause : nil,
+            automationId: id.uuidString, automation: trigger.name, enabled: enabled
+        ))
+    }
+
     private func home(of accessory: HMAccessory) -> HMHome? {
         manager.homes.first { $0.accessories.contains { $0.uniqueIdentifier == accessory.uniqueIdentifier } }
     }
@@ -567,6 +603,227 @@ final class HomeKitStore: NSObject, HomeBackend {
         }
     }
 
+    private func automationDTO(_ trigger: HMTrigger, in home: HMHome) -> AutomationDTO {
+        var dto = AutomationDTO(
+            id: trigger.uniqueIdentifier.uuidString, name: trigger.name, home: home.name, enabled: trigger.isEnabled,
+            lastFired: trigger.lastFireDate.map(Self.automationDate), kind: .other,
+            actionSets: trigger.actionSets.map { set in
+                AutomationActionSetDTO(
+                    id: set.uniqueIdentifier.uuidString, name: set.name, type: HomeKitNames.sceneKind(set.actionSetType),
+                    actions: set.actions.sorted { $0.uniqueIdentifier.uuidString < $1.uniqueIdentifier.uuidString }.map(automationActionDTO)
+                )
+            }
+        )
+        switch trigger {
+        case let event as HMEventTrigger:
+            dto.kind = .event
+            dto.events = event.events.map(automationEventDTO)
+            if !event.endEvents.isEmpty { dto.endEvents = event.endEvents.map(automationEventDTO) }
+            dto.recurrences = event.recurrences ?? []
+            dto.executeOnce = event.executeOnce
+            dto.predicate = event.predicate.map { structuredPredicate($0) ?? .string($0.predicateFormat) }
+        case let timer as HMTimerTrigger:
+            dto.kind = .timer
+            dto.fireDate = Self.automationDate(timer.fireDate)
+            dto.timeZone = timer.timeZone?.identifier
+            dto.recurrence = timer.recurrence
+        default:
+            break
+        }
+        return dto
+    }
+
+    private static func automationDate(_ date: Date) -> String {
+        date.ISO8601Format(.init(includingFractionalSeconds: true))
+    }
+
+    private func automationEventDTO(_ event: HMEvent) -> AutomationEventDTO {
+        switch event {
+        case let event as HMCharacteristicEvent<NSCopying>:
+            return AutomationEventDTO(
+                type: .characteristic, characteristic: automationCharacteristicDTO(event.characteristic),
+                triggerValue: Self.json(event.triggerValue, format: event.characteristic.metadata?.format)
+            )
+        case let event as HMCharacteristicThresholdRangeEvent:
+            return AutomationEventDTO(
+                type: .thresholdRange, characteristic: automationCharacteristicDTO(event.characteristic),
+                min: event.thresholdRange.minValue?.doubleValue, max: event.thresholdRange.maxValue?.doubleValue
+            )
+        case let event as HMSignificantTimeEvent:
+            return AutomationEventDTO(type: .significantTime, significantEvent: Self.significantEventName(event.significantEvent), offset: event.offset)
+        case let event as HMCalendarEvent:
+            return AutomationEventDTO(type: .calendar, dateComponents: event.fireDateComponents)
+        case let event as HMLocationEvent:
+            return AutomationEventDTO(type: .location, region: event.region.map { region in
+                let circle = region as? CLCircularRegion
+                return AutomationEventDTO.Region(
+                    identifier: region.identifier, notifyOnEntry: region.notifyOnEntry, notifyOnExit: region.notifyOnExit,
+                    latitude: circle?.center.latitude, longitude: circle?.center.longitude, radius: circle?.radius
+                )
+            })
+        case let event as HMPresenceEvent:
+            return Self.presenceEventDTO(event)
+        case let event as HMDurationEvent:
+            return AutomationEventDTO(type: .duration, duration: event.duration)
+        default:
+            return AutomationEventDTO(type: .unknown, description: event.description)
+        }
+    }
+
+    private static func significantEventName(_ value: HMSignificantEvent) -> String {
+        switch value {
+        case .sunrise: "sunrise"
+        case .sunset: "sunset"
+        default: value.rawValue
+        }
+    }
+
+    private static func presenceEventDTO(_ event: HMPresenceEvent) -> AutomationEventDTO {
+        let presenceType = switch event.presenceEventType {
+        case .everyEntry: "everyEntry"
+        case .everyExit: "everyExit"
+        case .firstEntry: "firstEntry"
+        case .lastExit: "lastExit"
+        default: String(event.presenceEventType.rawValue)
+        }
+        let userType = switch event.presenceUserType {
+        case .currentUser: "currentUser"
+        case .homeUsers: "homeUsers"
+        case .customUsers: "customUsers"
+        default: String(event.presenceUserType.rawValue)
+        }
+        return AutomationEventDTO(type: .presence, userType: userType, presenceType: presenceType)
+    }
+
+    private func automationActionDTO(_ action: HMAction) -> AutomationActionDTO {
+        guard let write = action as? HMCharacteristicWriteAction<NSCopying> else { return AutomationActionDTO(type: .unknown) }
+        return AutomationActionDTO(
+            type: .characteristicWrite, characteristic: automationCharacteristicDTO(write.characteristic),
+            targetValue: Self.json(write.targetValue, format: write.characteristic.metadata?.format)
+        )
+    }
+
+    private func automationCharacteristicDTO(_ characteristic: HMCharacteristic) -> AutomationCharacteristicDTO {
+        let service = characteristic.service
+        let accessory = service?.accessory
+        return AutomationCharacteristicDTO(
+            id: characteristic.uniqueIdentifier.uuidString, type: HomeKitNames.characteristic(characteristic),
+            label: characteristic.localizedDescription, serviceId: service?.uniqueIdentifier.uuidString,
+            accessoryId: accessory?.uniqueIdentifier.uuidString, accessory: accessory?.name, room: accessory?.room?.name
+        )
+    }
+
+    private func structuredPredicate(_ predicate: NSPredicate) -> JSONValue? {
+        if let compound = predicate as? NSCompoundPredicate {
+            let type: String
+            switch compound.compoundPredicateType {
+            case .and: type = "and"
+            case .or: type = "or"
+            case .not: type = "not"
+            @unknown default: return nil
+            }
+            let parts = compound.subpredicates.compactMap { $0 as? NSPredicate }
+            guard parts.count == compound.subpredicates.count else { return nil }
+            if compound.compoundPredicateType == .and, let characteristic = characteristicPredicate(parts) {
+                return characteristic
+            }
+            let children = parts.compactMap(structuredPredicate)
+            guard children.count == parts.count else { return nil }
+            return .object(["type": .string(type), "predicates": .array(children)])
+        }
+        guard let comparison = predicate as? NSComparisonPredicate, let comparisonOperator = Self.comparisonOperator(comparison),
+              let left = predicateExpression(comparison.leftExpression), let right = predicateExpression(comparison.rightExpression) else {
+            return nil
+        }
+        return .object(["type": .string("comparison"), "operator": .string(comparisonOperator), "left": left, "right": right])
+    }
+
+    /// HomeKit builds a characteristic condition as `characteristic == object AND characteristicValue <op> value`.
+    private func characteristicPredicate(_ parts: [NSPredicate]) -> JSONValue? {
+        guard parts.count == 2, let first = parts[0] as? NSComparisonPredicate, let second = parts[1] as? NSComparisonPredicate,
+              let firstKey = Self.predicateKeyPath(first.leftExpression), let secondKey = Self.predicateKeyPath(second.leftExpression) else {
+            return nil
+        }
+        let (address, comparison) = firstKey == HMCharacteristicKeyPath ? (first, second) : (second, first)
+        let valueKey = firstKey == HMCharacteristicKeyPath ? secondKey : firstKey
+        let addressKey = firstKey == HMCharacteristicKeyPath ? firstKey : secondKey
+        guard addressKey == HMCharacteristicKeyPath, valueKey == HMCharacteristicValueKeyPath,
+              Self.comparisonOperator(address) == "==", let comparisonOperator = Self.comparisonOperator(comparison),
+              address.rightExpression.expressionType == .constantValue,
+              let characteristic = address.rightExpression.constantValue as? HMCharacteristic,
+              comparison.rightExpression.expressionType == .constantValue,
+              let reference = Self.encodedJSON(automationCharacteristicDTO(characteristic)),
+              let value = Self.predicateConstant(comparison.rightExpression.constantValue, format: characteristic.metadata?.format) else {
+            return nil
+        }
+        return .object([
+            "type": .string("characteristic"), "characteristic": reference,
+            "operator": .string(comparisonOperator), "value": value,
+        ])
+    }
+
+    private static func comparisonOperator(_ comparison: NSComparisonPredicate) -> String? {
+        guard comparison.comparisonPredicateModifier == .direct, comparison.options.isEmpty else { return nil }
+        return switch comparison.predicateOperatorType {
+        case .lessThan: "<"
+        case .lessThanOrEqualTo: "<="
+        case .greaterThan: ">"
+        case .greaterThanOrEqualTo: ">="
+        case .equalTo: "=="
+        case .notEqualTo: "!="
+        default: nil
+        }
+    }
+
+    private static func predicateKeyPath(_ expression: NSExpression) -> String? {
+        expression.expressionType == .keyPath ? expression.keyPath : nil
+    }
+
+    private func predicateExpression(_ expression: NSExpression) -> JSONValue? {
+        switch expression.expressionType {
+        case .keyPath:
+            return .object(["type": .string("keyPath"), "keyPath": .string(expression.keyPath)])
+        case .function:
+            let args = expression.arguments ?? []
+            if expression.function == "now", args.isEmpty { return .object(["type": .string("now")]) }
+            // HomeKit expresses an offset from sunrise or sunset by shifting now() in the comparison.
+            guard expression.function == "add:to:", args.count == 2, args[0].expressionType == .function,
+                  args[0].function == "now", args[0].arguments?.isEmpty == true, args[1].expressionType == .constantValue,
+                  let offset = args[1].constantValue as? DateComponents, let fields = Self.encodedJSON(offset) else { return nil }
+            return .object(["type": .string("now"), "offset": fields])
+        case .constantValue:
+            switch expression.constantValue {
+            case let components as DateComponents:
+                return Self.encodedJSON(components).map { .object(["type": .string("dateComponents"), "value": $0]) }
+            case let date as Date:
+                return .object(["type": .string("date"), "value": .string(Self.automationDate(date))])
+            case let characteristic as HMCharacteristic:
+                return Self.encodedJSON(automationCharacteristicDTO(characteristic)).map {
+                    .object(["type": .string("characteristic"), "value": $0])
+                }
+            case let presence as HMPresenceEvent:
+                return Self.encodedJSON(Self.presenceEventDTO(presence))
+            default:
+                return Self.predicateConstant(expression.constantValue).map { .object(["type": .string("constant"), "value": $0]) }
+            }
+        default:
+            return nil
+        }
+    }
+
+    private static func predicateConstant(_ value: Any?, format: String? = nil) -> JSONValue? {
+        switch value {
+        case nil, is NSNull: return .null
+        case is String, is NSNumber, is Data: return json(value, format: format)
+        default: return nil
+        }
+    }
+
+    private static func encodedJSON<T: Encodable>(_ value: T) -> JSONValue? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return try? JSONDecoder().decode(JSONValue.self, from: data)
+    }
+
     /// Scenes as the Home app shows them; automation-owned action sets are hidden.
     private static func userScenes(_ h: HMHome) -> [HMActionSet] {
         h.actionSets.filter { $0.actionSetType != HMActionSetTypeTriggerOwned }
@@ -630,6 +887,15 @@ extension HomeKitStore: HMHomeManagerDelegate, HMHomeDelegate, HMAccessoryDelega
         Task { @MainActor in
             let first = !self.homesLoaded
             self.homesLoaded = true
+            var triggerIds: Set<UUID> = []
+            for home in manager.homes {
+                home.delegate = self
+                for trigger in home.triggers {
+                    triggerIds.insert(trigger.uniqueIdentifier)
+                    self.publishAutomationChange(trigger, in: home, origin: "notification")
+                }
+            }
+            self.automationEnabled = self.automationEnabled.filter { triggerIds.contains($0.key) }
             Log.info("HomeKit has \(manager.homes.count) home(s), \(manager.homes.reduce(0) { $0 + $1.accessories.count }) accessories")
             if first {
                 Task { await self.attach() }
@@ -659,6 +925,18 @@ extension HomeKitStore: HMHomeManagerDelegate, HMHomeDelegate, HMAccessoryDelega
 
     nonisolated func home(_ home: HMHome, didUpdate room: HMRoom, for accessory: HMAccessory) {
         Task { @MainActor in self.publishHomes(home, accessory) }
+    }
+
+    nonisolated func home(_ home: HMHome, didAdd trigger: HMTrigger) {
+        Task { @MainActor in self.automationEnabled[trigger.uniqueIdentifier] = trigger.isEnabled }
+    }
+
+    nonisolated func home(_ home: HMHome, didRemove trigger: HMTrigger) {
+        Task { @MainActor in self.automationEnabled.removeValue(forKey: trigger.uniqueIdentifier) }
+    }
+
+    nonisolated func home(_ home: HMHome, didUpdate trigger: HMTrigger) {
+        Task { @MainActor in self.publishAutomationChange(trigger, in: home, origin: "notification") }
     }
 
     nonisolated func accessoryDidUpdateName(_ accessory: HMAccessory) {

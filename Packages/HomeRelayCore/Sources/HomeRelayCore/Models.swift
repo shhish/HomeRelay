@@ -202,6 +202,177 @@ public struct SceneDTO: Codable, Sendable, Equatable {
     }
 }
 
+public struct AutomationDTO: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable { case event, timer, other }
+
+    public var id: String
+    public var name: String
+    public var home: String
+    public var enabled: Bool
+    public var lastFired: String?
+    public var kind: Kind
+    public var actionSets: [AutomationActionSetDTO]
+    public var events: [AutomationEventDTO]?
+    public var endEvents: [AutomationEventDTO]?
+    public var recurrences: [DateComponents]?
+    public var executeOnce: Bool?
+    /// A structured predicate tree, or HomeKit's predicateFormat string.
+    public var predicate: JSONValue?
+    public var fireDate: String?
+    public var timeZone: String?
+    public var recurrence: DateComponents?
+
+    public init(
+        id: String, name: String, home: String, enabled: Bool, lastFired: String? = nil, kind: Kind,
+        actionSets: [AutomationActionSetDTO], events: [AutomationEventDTO]? = nil,
+        endEvents: [AutomationEventDTO]? = nil, recurrences: [DateComponents]? = nil, executeOnce: Bool? = nil,
+        predicate: JSONValue? = nil, fireDate: String? = nil, timeZone: String? = nil, recurrence: DateComponents? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.home = home
+        self.enabled = enabled
+        self.lastFired = lastFired
+        self.kind = kind
+        self.actionSets = actionSets
+        self.events = events
+        self.endEvents = endEvents
+        self.recurrences = recurrences
+        self.executeOnce = executeOnce
+        self.predicate = predicate
+        self.fireDate = fireDate
+        self.timeZone = timeZone
+        self.recurrence = recurrence
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(name, forKey: .name)
+        try fields.encode(home, forKey: .home)
+        try fields.encode(enabled, forKey: .enabled)
+        try fields.encode(lastFired, forKey: .lastFired)
+        try fields.encode(kind, forKey: .kind)
+        try fields.encode(actionSets, forKey: .actionSets)
+        try fields.encodeIfPresent(events, forKey: .events)
+        try fields.encodeIfPresent(endEvents, forKey: .endEvents)
+        try fields.encodeIfPresent(recurrences, forKey: .recurrences)
+        try fields.encodeIfPresent(executeOnce, forKey: .executeOnce)
+        try fields.encodeIfPresent(predicate, forKey: .predicate)
+        try fields.encodeIfPresent(fireDate, forKey: .fireDate)
+        try fields.encodeIfPresent(timeZone, forKey: .timeZone)
+        try fields.encodeIfPresent(recurrence, forKey: .recurrence)
+    }
+}
+
+/// An address for the exact characteristic, even on accessories with several services of the same type.
+public struct AutomationCharacteristicDTO: Codable, Sendable, Equatable {
+    public var id: String
+    public var type: String
+    public var label: String
+    public var serviceId: String?
+    public var accessoryId: String?
+    public var accessory: String?
+    public var room: String?
+
+    public init(id: String, type: String, label: String, serviceId: String?, accessoryId: String?, accessory: String?, room: String?) {
+        self.id = id
+        self.type = type
+        self.label = label
+        self.serviceId = serviceId
+        self.accessoryId = accessoryId
+        self.accessory = accessory
+        self.room = room
+    }
+}
+
+public struct AutomationEventDTO: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable {
+        case characteristic, thresholdRange, significantTime, calendar, location, presence, duration, unknown
+    }
+
+    public struct Region: Codable, Sendable, Equatable {
+        public var identifier: String
+        public var notifyOnEntry: Bool
+        public var notifyOnExit: Bool
+        public var latitude: Double?
+        public var longitude: Double?
+        public var radius: Double?
+
+        public init(identifier: String, notifyOnEntry: Bool, notifyOnExit: Bool, latitude: Double?, longitude: Double?, radius: Double?) {
+            self.identifier = identifier
+            self.notifyOnEntry = notifyOnEntry
+            self.notifyOnExit = notifyOnExit
+            self.latitude = latitude
+            self.longitude = longitude
+            self.radius = radius
+        }
+    }
+
+    public var type: Kind
+    public var characteristic: AutomationCharacteristicDTO?
+    public var triggerValue: JSONValue?
+    public var min: Double?
+    public var max: Double?
+    public var significantEvent: String?
+    public var offset: DateComponents?
+    public var dateComponents: DateComponents?
+    public var region: Region?
+    public var userType: String?
+    public var presenceType: String?
+    public var duration: Double?
+    public var description: String?
+
+    public init(
+        type: Kind, characteristic: AutomationCharacteristicDTO? = nil, triggerValue: JSONValue? = nil,
+        min: Double? = nil, max: Double? = nil, significantEvent: String? = nil, offset: DateComponents? = nil,
+        dateComponents: DateComponents? = nil, region: Region? = nil, userType: String? = nil, presenceType: String? = nil,
+        duration: Double? = nil, description: String? = nil
+    ) {
+        self.type = type
+        self.characteristic = characteristic
+        self.triggerValue = triggerValue
+        self.min = min
+        self.max = max
+        self.significantEvent = significantEvent
+        self.offset = offset
+        self.dateComponents = dateComponents
+        self.region = region
+        self.userType = userType
+        self.presenceType = presenceType
+        self.duration = duration
+        self.description = description
+    }
+}
+
+public struct AutomationActionSetDTO: Codable, Sendable, Equatable {
+    public var id: String
+    public var name: String
+    public var type: String
+    public var actions: [AutomationActionDTO]
+
+    public init(id: String, name: String, type: String, actions: [AutomationActionDTO]) {
+        self.id = id
+        self.name = name
+        self.type = type
+        self.actions = actions
+    }
+}
+
+public struct AutomationActionDTO: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable { case characteristicWrite, unknown }
+
+    public var type: Kind
+    public var characteristic: AutomationCharacteristicDTO?
+    public var targetValue: JSONValue?
+
+    public init(type: Kind, characteristic: AutomationCharacteristicDTO? = nil, targetValue: JSONValue? = nil) {
+        self.type = type
+        self.characteristic = characteristic
+        self.targetValue = targetValue
+    }
+}
+
 public struct HomeDTO: Codable, Sendable, Equatable {
     public var id: String
     public var name: String
@@ -220,7 +391,7 @@ public struct HomeDTO: Codable, Sendable, Equatable {
 
 /// A change pushed to `/api/v1/events` subscribers.
 public struct HomeEvent: Codable, Sendable, Equatable {
-    /// `characteristic`, `reachability` or `homes`. (`gap` frames on the stream are a separate shape.)
+    /// `characteristic`, `reachability`, `automation` or `homes`. (`gap` frames use a separate shape.)
     public var type: String
     public var home: String?
     public var accessoryId: String?
@@ -231,6 +402,9 @@ public struct HomeEvent: Codable, Sendable, Equatable {
     public var characteristic: String?
     public var value: JSONValue?
     public var reachable: Bool?
+    public var automationId: String?
+    public var automation: String?
+    public var enabled: Bool?
     public var ts: String
     /// Position in the event log, increasing across restarts. Absent when the log is off.
     public var seq: Int64?
@@ -250,7 +424,8 @@ public struct HomeEvent: Codable, Sendable, Equatable {
         type: String, home: String? = nil, accessoryId: String? = nil, accessory: String? = nil,
         room: String? = nil, serviceId: String? = nil, characteristicId: String? = nil,
         characteristic: String? = nil, value: JSONValue? = nil, reachable: Bool? = nil, ts: String = HomeEvent.now(),
-        origin: String? = nil, by: String? = nil, scene: String? = nil, cause: String? = nil
+        origin: String? = nil, by: String? = nil, scene: String? = nil, cause: String? = nil,
+        automationId: String? = nil, automation: String? = nil, enabled: Bool? = nil
     ) {
         self.type = type
         self.home = home
@@ -262,6 +437,9 @@ public struct HomeEvent: Codable, Sendable, Equatable {
         self.characteristic = characteristic
         self.value = value
         self.reachable = reachable
+        self.automationId = automationId
+        self.automation = automation
+        self.enabled = enabled
         self.ts = ts
         self.origin = origin
         self.by = by

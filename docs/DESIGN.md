@@ -2,7 +2,8 @@
 
 - **What it is:** a headless Mac Catalyst service that serves Apple Home over a token-protected LAN API (`docs/API.md`), for microcontrollers and other local clients.
 - **In scope since November 2026:** a durable event log, and later long-term history and virtual accessories ("States"), because HomeRelay sees every value first and knows exactly when it wasn't running. See "Event log" below.
-- **Not in scope:** MCP, a Homebridge fallback, public internet exposure, automations or rules. Rules run in a separate engine that consumes the event stream and calls this API.
+- **Apple Home automations:** the API lists existing triggers and action sets and can enable or disable a trigger. A separate engine runs rules using HomeRelay's event stream and HTTP API.
+- **Not in scope:** MCP, a Homebridge fallback, public internet exposure, or editing the definition of an Apple Home automation.
 - **Platform:** Mac Catalyst only. The iOS target exists because Catalyst requires it; nothing ships to iPhone or iPad. The service persists events, history and States, and has no UI beyond a 1x1 hidden window that HomeKit needs.
 - **Exposure:** LAN on port 18796. GET `/api/v1/health` and its `/ready`, `/history` and `/bridge` subroutes are public; other API operations need a bearer token (OPTIONS preflight is public). Health routes reject other methods with 405 and `Allow: GET`. Don't put it behind a public hostname.
 

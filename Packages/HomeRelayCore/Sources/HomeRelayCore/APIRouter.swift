@@ -142,6 +142,22 @@ public struct APIRouter: Sendable {
         case ("POST", 3, "scenes") where rest[2] == "run":
             try requireControl(token)
             return try json(await backend.runScene(rest[1], home: home))
+        case ("GET", 1, "automations"):
+            let enabled: Bool?
+            switch q["enabled"] {
+            case nil: enabled = nil
+            case "true": enabled = true
+            case "false": enabled = false
+            default: throw APIError.badRequest("enabled must be true or false")
+            }
+            return try json(await backend.automations(home: home, enabled: enabled))
+        case ("POST", 2, "automations"):
+            try requireControl(token)
+            let body = try decodeObject(request.body)
+            guard body.count == 1, case .bool(let enabled)? = body["enabled"] else {
+                throw APIError.badRequest("Body must be {\"enabled\": true} or {\"enabled\": false}")
+            }
+            return try json(await backend.setAutomationEnabled(id: rest[1], home: home, enabled: enabled))
         case ("GET", 1, "events"):
             let resume = q["since"] ?? request.headers["last-event-id"]
             let since: Int64?
