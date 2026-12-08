@@ -38,6 +38,7 @@ public struct APIRouter: Sendable {
 
     public func handle(_ request: HTTPRequest) async -> HTTPResponse {
         let started = ContinuousClock.now
+        var failure: APIError?
         var caller = "-"
         let response: HTTPResponse
         do {
@@ -70,12 +71,19 @@ public struct APIRouter: Sendable {
             }
         } catch let error as APIError {
             response = Self.errorResponse(error)
+            failure = error
         } catch {
-            response = Self.errorResponse(.deviceFailed(error.localizedDescription))
+            let wrapped = APIError.deviceFailed(error.localizedDescription)
+            response = Self.errorResponse(wrapped)
+            failure = wrapped
         }
         let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
         let quiet = (request.method == "GET" || request.method == "OPTIONS") && response.status < 400 && !logReads
         if !quiet { log("\(request.method) \(request.path) \(response.status) \(ms)ms by \(caller) from \(request.remoteAddress ?? "?")") }
+        // Server-side failures say why in the log; client errors are the caller's to read.
+        if response.status >= 500, let failure {
+            log("  \(failure.code): \(String(failure.message.prefix(500)))")
+        }
         return response
     }
 
