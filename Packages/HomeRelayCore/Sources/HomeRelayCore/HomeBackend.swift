@@ -16,7 +16,10 @@ public protocol HomeBackend: Sendable {
     func setAccessory(_ ref: String, home: String?, values: [String: JSONValue]) async throws -> AccessoryDTO
     func toggleAccessory(_ ref: String, home: String?) async throws -> AccessoryDTO
     func writeCharacteristic(id: String, value: JSONValue) async throws -> CharacteristicDTO
-    func scenes(home: String?) async throws -> [SceneDTO]
+    func scenes(home: String?, detail: Bool) async throws -> [SceneDTO]
+    func scene(id: String, home: String?) async throws -> SceneDTO
+    func putScene(_ ref: String, home: String?, actions: [SceneAccessoryActions], create: Bool) async throws -> SceneDTO
+    func deleteScene(id: String, home: String?) async throws
     func runScene(_ ref: String, home: String?) async throws -> SceneDTO
     func automations(home: String?, enabled: Bool?) async throws -> [AutomationDTO]
     func automation(id: String, home: String?) async throws -> AutomationDTO
@@ -51,6 +54,9 @@ public struct APIError: Error, Sendable, Equatable {
     }
     public static func unavailable(_ message: String) -> APIError {
         APIError(status: 503, code: "homekit_unavailable", message: message)
+    }
+    public static func sceneProtected(_ name: String) -> APIError {
+        APIError(status: 403, code: "scene_protected", message: "Scene '\(name)' is protected by Apple Home")
     }
     public static func deviceFailed(_ message: String) -> APIError {
         APIError(status: 502, code: "device_error", message: message)

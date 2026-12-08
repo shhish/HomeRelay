@@ -15,6 +15,8 @@ final class HomeKitStore: NSObject, HomeBackend {
     private var homesLoaded = false
     /// Last enabled state reported for each trigger. HomeKit also notifies for other trigger edits.
     private var automationEnabled: [UUID: Bool] = [:]
+    /// HomeKit mutations suspend the main actor between edits.
+    private var sceneWrites: Set<UUID> = []
     private var attribution = ChangeAttribution()
     /// Characteristics with a notification request in flight.
     private var enabling: Set<UUID> = []
@@ -144,17 +146,107 @@ final class HomeKitStore: NSObject, HomeBackend {
         return characteristicDTO(found.characteristic)
     }
 
-    func scenes(home: String?) async throws -> [SceneDTO] {
-        try await selectHomes(home).flatMap(sceneDTOs)
+    func scenes(home: String?, detail: Bool) async throws -> [SceneDTO] {
+        try await selectHomes(home).flatMap { sceneDTOs($0, detail: detail) }
+    }
+
+    func scene(id: String, home: String?) async throws -> SceneDTO {
+        let homes = try await selectHomes(home)
+        let (h, set) = try sceneByID(id, in: homes, includeProtected: false)
+        return sceneDTO(set, in: h, detail: true)
+    }
+
+    func putScene(_ ref: String, home: String?, actions: [SceneAccessoryActions], create: Bool) async throws -> SceneDTO {
+        let homes = try await selectHomes(home)
+        let name = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw APIError.badRequest("A scene name or id is required") }
+        let h: HMHome
+        let existing: HMActionSet?
+        do {
+            (h, existing) = try resolveScene(name, in: homes, includeProtected: true)
+        } catch let error as APIError where error.status == 404 && create && UUID(uuidString: name) == nil {
+            guard homes.count == 1, let targetHome = homes.first else {
+                throw APIError.badRequest("Choose a home with ?home= to create a scene")
+            }
+            h = targetHome
+            existing = nil
+        }
+        if let existing { try requireUserScene(existing) }
+        try beginSceneWrite(in: h)
+        defer { sceneWrites.remove(h.uniqueIdentifier) }
+
+        let writes = try SceneEdits.writes(actions) { id in
+            guard let uuid = UUID(uuidString: id),
+                  let accessory = h.accessories.first(where: { $0.uniqueIdentifier == uuid }) else { return nil }
+            return dto(accessory, in: h)
+        }
+        let old = existing.map(orderedActions) ?? []
+        let edits = SceneEdits.plan(writes, current: old.map(automationActionDTO)) { index, write in
+            let action = old[index] as? HMCharacteristicWriteAction<NSCopying>
+            return (action?.targetValue as? NSObject) == Self.sceneTarget(write.value)
+        }
+        var changed = false
+        defer {
+            if changed {
+                refreshAttribution()
+                publishHomes(h)
+            }
+        }
+        let set: HMActionSet
+        var prior: [String] = []
+        if let existing {
+            set = existing
+        } else {
+            do {
+                set = try await h.addActionSet(named: name)
+            } catch {
+                throw SceneEdits.failure(error, applied: [], pending: ["create scene '\(name)'"] + edits.map(\.description))
+            }
+            changed = true
+            prior.append("create scene '\(name)' (\(set.uniqueIdentifier.uuidString))")
+        }
+        try await SceneEdits.apply(edits, after: prior) { operation in
+            switch operation {
+            case .add(let write):
+                guard let id = UUID(uuidString: write.characteristicId), let found = findCharacteristic(id, in: h) else {
+                    throw APIError.notFound("Characteristic \(write.characteristicId) is no longer available")
+                }
+                let action = HMCharacteristicWriteAction<NSCopying>(
+                    characteristic: found.characteristic, targetValue: Self.sceneTarget(write.value)
+                )
+                try await set.addAction(action)
+            case .update(let index, let write):
+                guard let action = old[index] as? HMCharacteristicWriteAction<NSCopying> else {
+                    throw APIError.deviceFailed("Existing action is no longer a characteristic write")
+                }
+                try await action.updateTargetValue(Self.sceneTarget(write.value))
+            case .remove(let index):
+                try await set.removeAction(old[index])
+            }
+            changed = true
+        }
+        changed = true // A successful PUT also invalidates clients' scene snapshots.
+        return sceneDTO(set, in: h, detail: true)
+    }
+
+    func deleteScene(id: String, home: String?) async throws {
+        let homes = try await selectHomes(home)
+        let (h, set) = try sceneByID(id, in: homes, includeProtected: true)
+        try requireUserScene(set)
+        try beginSceneWrite(in: h)
+        defer { sceneWrites.remove(h.uniqueIdentifier) }
+        do {
+            try await h.removeActionSet(set)
+        } catch {
+            throw SceneEdits.failure(error, applied: [], pending: ["delete scene '\(set.name)' (\(id))"])
+        }
+        refreshAttribution()
+        publishHomes(h)
     }
 
     func runScene(_ ref: String, home: String?) async throws -> SceneDTO {
         let homes = try await selectHomes(home)
-        let all = homes.flatMap { h in Self.userScenes(h).map { (h, $0) } }
-        let named = try RefResolver.resolve(ref, in: all.map { Named(id: $0.1.uniqueIdentifier.uuidString, name: $0.1.name, room: $0.0.name) }, kind: "scene")
-        guard let (h, scene) = all.first(where: { $0.1.uniqueIdentifier.uuidString == named.id }) else {
-            throw APIError.notFound("Scene vanished: \(ref)")
-        }
+        let (h, scene) = try resolveScene(ref, in: homes, includeProtected: false)
         let targets = scene.actions.compactMap { action -> (HMCharacteristic, JSONValue?)? in
             guard let write = action as? HMCharacteristicWriteAction<NSCopying> else { return nil }
             return (write.characteristic, Self.json(write.targetValue, format: write.characteristic.metadata?.format))
@@ -178,7 +270,7 @@ final class HomeKitStore: NSObject, HomeBackend {
             publishChange(characteristic, value: value, origin: "scene", scene: scene.name)
         }
         Log.info("Ran scene \(scene.name)")
-        return SceneDTO(id: named.id, name: scene.name, home: h.name, kind: HomeKitNames.sceneKind(scene.actionSetType))
+        return sceneDTO(scene, in: h, detail: false)
     }
 
     func automations(home: String?, enabled: Bool?) async throws -> [AutomationDTO] {
@@ -221,6 +313,49 @@ final class HomeKitStore: NSObject, HomeBackend {
 
     // MARK: - Selection
 
+    private func resolveScene(_ ref: String, in homes: [HMHome], includeProtected: Bool) throws -> (HMHome, HMActionSet) {
+        let pairs = homes.flatMap { h in
+            Self.sceneCandidates(in: h, includeProtected: includeProtected).map { (h, $0) }
+        }
+        let named = try RefResolver.resolve(
+            ref, in: pairs.map { Named(id: $0.1.uniqueIdentifier.uuidString, name: $0.1.name, room: $0.0.name) },
+            kind: "scene"
+        )
+        return pairs.first { $0.1.uniqueIdentifier.uuidString == named.id }!
+    }
+
+    private func sceneByID(_ id: String, in homes: [HMHome], includeProtected: Bool) throws -> (HMHome, HMActionSet) {
+        if let uuid = UUID(uuidString: id) {
+            for h in homes {
+                if let set = Self.sceneCandidates(in: h, includeProtected: includeProtected)
+                    .first(where: { $0.uniqueIdentifier == uuid }) {
+                    return (h, set)
+                }
+            }
+        }
+        throw APIError.notFound("No scene with id \(id)")
+    }
+
+    private static func sceneCandidates(in home: HMHome, includeProtected: Bool) -> [HMActionSet] {
+        guard includeProtected else { return userScenes(home) }
+        // Trigger-owned sets may only be exposed through their trigger.
+        let builtIns = [HMActionSetTypeWakeUp, HMActionSetTypeSleep, HMActionSetTypeHomeArrival, HMActionSetTypeHomeDeparture]
+            .compactMap { home.builtinActionSet(ofType: $0) }
+        var seen: Set<UUID> = []
+        return (home.actionSets + builtIns + home.triggers.flatMap(\.actionSets))
+            .filter { seen.insert($0.uniqueIdentifier).inserted }
+    }
+
+    private func requireUserScene(_ scene: HMActionSet) throws {
+        guard scene.actionSetType == HMActionSetTypeUserDefined else { throw APIError.sceneProtected(scene.name) }
+    }
+
+    private func beginSceneWrite(in home: HMHome) throws {
+        guard sceneWrites.insert(home.uniqueIdentifier).inserted else {
+            throw APIError(status: 409, code: "scene_busy", message: "A scene edit is already in progress in '\(home.name)'")
+        }
+    }
+
     private func resolveAutomation(id: String, home: String?) async throws -> (HMTrigger, HMHome) {
         let homes = try await selectHomes(home)
         if let uuid = UUID(uuidString: id) {
@@ -251,8 +386,8 @@ final class HomeKitStore: NSObject, HomeBackend {
         return pairs.first { $0.0.uniqueIdentifier.uuidString == named.id }!
     }
 
-    private func findCharacteristic(_ id: UUID) -> (characteristic: HMCharacteristic, accessory: HMAccessory)? {
-        for h in manager.homes {
+    private func findCharacteristic(_ id: UUID, in home: HMHome? = nil) -> (characteristic: HMCharacteristic, accessory: HMAccessory)? {
+        for h in home.map({ [$0] }) ?? manager.homes {
             for a in h.accessories {
                 for s in a.services {
                     if let c = s.characteristics.first(where: { $0.uniqueIdentifier == id }) { return (c, a) }
@@ -263,6 +398,15 @@ final class HomeKitStore: NSObject, HomeBackend {
     }
 
     // MARK: - Reads and writes
+
+    private static func sceneTarget(_ value: PrimitiveValue) -> NSObject & NSCopying {
+        switch value {
+        case .bool(let value): NSNumber(value: value)
+        case .int(let value): NSNumber(value: value)
+        case .double(let value): NSNumber(value: value)
+        case .string(let value): value as NSString
+        }
+    }
 
     /// Refreshes readable values on reachable accessories. Values HomeKit keeps
     /// current through change notifications are trusted unless `force` is set:
@@ -646,10 +790,19 @@ final class HomeKitStore: NSObject, HomeBackend {
         }
     }
 
-    private func sceneDTOs(_ h: HMHome) -> [SceneDTO] {
-        Self.userScenes(h).map {
-            SceneDTO(id: $0.uniqueIdentifier.uuidString, name: $0.name, home: h.name, kind: HomeKitNames.sceneKind($0.actionSetType))
-        }
+    private func sceneDTOs(_ h: HMHome, detail: Bool = false) -> [SceneDTO] {
+        Self.userScenes(h).map { sceneDTO($0, in: h, detail: detail) }
+    }
+
+    private func sceneDTO(_ set: HMActionSet, in home: HMHome, detail: Bool) -> SceneDTO {
+        SceneDTO(
+            id: set.uniqueIdentifier.uuidString, name: set.name, home: home.name, kind: HomeKitNames.sceneKind(set.actionSetType),
+            actions: detail ? orderedActions(set).map(automationActionDTO) : nil
+        )
+    }
+
+    private func orderedActions(_ set: HMActionSet) -> [HMAction] {
+        set.actions.sorted { $0.uniqueIdentifier.uuidString < $1.uniqueIdentifier.uuidString }
     }
 
     private func automationDTO(_ trigger: HMTrigger, in home: HMHome) -> AutomationDTO {
@@ -659,7 +812,7 @@ final class HomeKitStore: NSObject, HomeBackend {
             actionSets: trigger.actionSets.map { set in
                 AutomationActionSetDTO(
                     id: set.uniqueIdentifier.uuidString, name: set.name, type: HomeKitNames.sceneKind(set.actionSetType),
-                    actions: set.actions.sorted { $0.uniqueIdentifier.uuidString < $1.uniqueIdentifier.uuidString }.map(automationActionDTO)
+                    actions: orderedActions(set).map(automationActionDTO)
                 )
             }
         )

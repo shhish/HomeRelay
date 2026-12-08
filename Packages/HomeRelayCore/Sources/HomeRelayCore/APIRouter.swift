@@ -138,7 +138,35 @@ public struct APIRouter: Sendable {
             guard let value = body["value"] else { throw APIError.badRequest("Body must be {\"value\": ...}") }
             return try json(await backend.writeCharacteristic(id: rest[1], value: value))
         case ("GET", 1, "scenes"):
-            return try json(await backend.scenes(home: home))
+            return try json(await backend.scenes(home: home, detail: flag(q["detail"])))
+        case ("GET", 2, "scenes"):
+            return try json(await backend.scene(id: rest[1], home: home))
+        case ("PUT", 2, "scenes"):
+            try requireControl(token)
+            let body = try decodeObject(request.body)
+            guard case .array(let entries)? = body["actions"],
+                  body.keys.allSatisfy({ $0 == "actions" || $0 == "create" }) else {
+                throw APIError.badRequest("Body needs an actions array and may include a boolean create")
+            }
+            let create: Bool
+            switch body["create"] {
+            case nil: create = false
+            case .bool(let value)?: create = value
+            default: throw APIError.badRequest("create must be true or false")
+            }
+            let actions = try entries.map { entry in
+                guard case .object(let action) = entry, action.count == 2,
+                      case .string(let id)? = action["accessoryId"], !id.isEmpty,
+                      case .object(let values)? = action["values"] else {
+                    throw APIError.badRequest("Each action needs an accessoryId string and a values object")
+                }
+                return SceneAccessoryActions(accessoryId: id, values: values)
+            }
+            return try json(await backend.putScene(rest[1], home: home, actions: actions, create: create))
+        case ("DELETE", 2, "scenes"):
+            try requireControl(token)
+            try await backend.deleteScene(id: rest[1], home: home)
+            return HTTPResponse(status: 204, headers: Self.corsHeaders)
         case ("POST", 3, "scenes") where rest[2] == "run":
             try requireControl(token)
             return try json(await backend.runScene(rest[1], home: home))

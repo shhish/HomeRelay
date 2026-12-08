@@ -6,7 +6,7 @@ import Testing
 
 /// Runs the real NIO server on an ephemeral port in front of `FakeHome`.
 final class TestServer: Sendable {
-    let home = FakeHome()
+    let home: FakeHome
     let events: EventHub
     let port: Int
     private let task: Task<Void, Never>
@@ -20,6 +20,7 @@ final class TestServer: Sendable {
         bridgeStatus: (@Sendable () async -> Data)? = nil
     ) async throws {
         self.events = events
+        self.home = FakeHome(events: events)
         dir = FileManager.default.temporaryDirectory.appending(path: "homerelay-http-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tokenFile = dir.appending(path: "tokens.json")

@@ -31,7 +31,10 @@ Wherever a path takes `{ref}`, use an id or a name:
 | PATCH | `/accessories/{ref}` | control | Alias of POST `/accessories/{ref}` |
 | POST | `/accessories/{ref}/toggle` | control | Flip `on`, `active` or the lock, whichever the accessory has |
 | PUT | `/characteristics/{id}` | control | Low-level write: `{"value": ...}` to one characteristic by id |
-| GET | `/scenes` | read | Scenes as the Home app shows them |
+| GET | `/scenes?home=&detail=true` | read | Scenes as the Home app shows them, with actions when `detail=true` |
+| GET | `/scenes/{id}` | read | One scene with its actions |
+| PUT | `/scenes/{name-or-id}` | control | Replace a user scene's characteristic actions, optionally creating the scene by name |
+| DELETE | `/scenes/{id}` | control | Delete a user scene, returning `204 No Content` |
 | POST | `/scenes/{ref}/run` | control | Run a scene |
 | GET | `/automations?home=&enabled=true` | read | Apple Home automations with their triggers and actions |
 | GET | `/automations/{id}?home=` | read | One Apple Home automation, with its triggers and actions |
@@ -98,6 +101,30 @@ Categories include `lightbulb`, `outlet`, `switch`, `fan`, `thermostat`, `doorLo
 - `locked: true|false` sets a lock's target state.
 
 An unknown key returns `422` listing what the accessory can write.
+
+## Scenes
+
+`GET /scenes` returns `id`, `name`, `home` and `kind`. That summary also appears in `/snapshot` and in the response to running a scene. Use `GET /scenes?detail=true` or `GET /scenes/{id}` to include an `actions` array, which can be empty. Each entry uses the same shape as an action in an automation. A `characteristicWrite` includes a `characteristic` reference and `targetValue`. Other actions report `type: "unknown"` and their HomeKit `class`. Trigger-owned action sets are listed with their automations.
+
+For example, `PUT /scenes/Studio%20Evening?home=Demo%20Home` with a control token creates or updates the example scene.
+
+```json
+{
+  "actions": [
+    {
+      "accessoryId": "88888888-8888-4888-8888-888888888888",
+      "values": {"on": true, "brightness": 40, "colorTemperature": 350}
+    }
+  ],
+  "create": true
+}
+```
+
+- PUT returns `200` with the detailed scene. Names match case-insensitively. Use the scene id or `?home=` to resolve an ambiguous name. Set `create: true` to create a missing scene by name. If HomeRelay sees several homes, choose the home with `?home=` when creating. A missing id or a missing name without `create: true` returns `404 not_found`.
+- Each `accessoryId` must be an id in the scene's home. The same friendly names, aliases and coercion rules as accessory writes apply. HomeRelay validates the entire request before changing the scene. Invalid values and duplicate targets return `422 invalid_value`, including aliases that resolve to the same characteristic.
+- PUT adds and updates actions before removing obsolete characteristic writes. Use `"actions": []` to clear all characteristic writes. Actions of unknown types stay in the scene. Editing a scene leaves accessory values alone until the scene runs.
+- PUT and DELETE return `403 scene_protected` for built-in scenes (wake up, sleep, arrive and leave) and for trigger-owned action sets. A read token gets `403 forbidden`. A second scene edit in the same home while one is in progress returns `409 scene_busy`.
+- If HomeKit rejects an edit, HomeRelay stops and returns `502 scene_edit_failed`. The message lists the changes HomeKit accepted and the changes still pending, including the failed operation. Use GET to check the scene before retrying. Successful PUT or DELETE and partial edits that changed a scene publish a `homes` event.
 
 ## Automations
 

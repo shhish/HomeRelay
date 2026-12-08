@@ -193,12 +193,15 @@ public struct SceneDTO: Codable, Sendable, Equatable {
     public var home: String
     /// Apple's built-in scene kind (`wakeUp`, `sleep`, `homeArrival`, `homeDeparture`) or `user`.
     public var kind: String
+    /// Omitted from summary responses.
+    public var actions: [AutomationActionDTO]?
 
-    public init(id: String, name: String, home: String, kind: String) {
+    public init(id: String, name: String, home: String, kind: String, actions: [AutomationActionDTO]? = nil) {
         self.id = id
         self.name = name
         self.home = home
         self.kind = kind
+        self.actions = actions
     }
 }
 

@@ -7,6 +7,22 @@ actor FakeHome: HomeBackend {
     var fanActive = 0
     var lockTarget = 1
     var ranScenes: [String] = []
+    private let events: EventHub
+    private var sceneList = [
+        SceneDTO(id: "SC-1", name: "Good Night", home: "Home", kind: "sleep", actions: []),
+        SceneDTO(id: "SC-2", name: "Movie", home: "Home", kind: "user", actions: [
+            AutomationActionDTO(type: .characteristicWrite, characteristic: AutomationCharacteristicDTO(
+                id: "C-ON", type: "on", label: "Power State", serviceId: "S-LIGHT",
+                accessoryId: "LAMP-1", accessory: "Desk Lamp", room: "Office"
+            ), targetValue: .bool(false)),
+            AutomationActionDTO(type: .characteristicWrite, characteristic: AutomationCharacteristicDTO(
+                id: "C-BRI", type: "brightness", label: "Brightness", serviceId: "S-LIGHT",
+                accessoryId: "LAMP-1", accessory: "Desk Lamp", room: "Office"
+            ), targetValue: .int(30)),
+            AutomationActionDTO(type: .unknown, class: "HMShortcutAction"),
+        ]),
+        SceneDTO(id: "SET-1", name: "Hall lights", home: "Home", kind: "triggerOwned", actions: []),
+    ]
     private var automationList = [
         AutomationDTO(
             id: "AUTO-1", name: "Hall motion lights", home: "Home", enabled: true, kind: .event,
@@ -31,6 +47,10 @@ actor FakeHome: HomeBackend {
     /// Request context seen by the last write, as the real backend would label its events.
     var lastWriteContext: (caller: String?, cause: String?)?
     var ready = true
+
+    init(events: EventHub = EventHub()) {
+        self.events = events
+    }
 
     static func makeLamp(on: Bool, brightness: Int) -> AccessoryDTO {
         AccessoryDTO(
@@ -79,11 +99,12 @@ actor FakeHome: HomeBackend {
     func status() async -> BackendStatus { BackendStatus(state: ready ? "ready" : "starting") }
 
     func homes() async throws -> [HomeSummary] {
-        [HomeSummary(id: "HOME-1", name: "Home", rooms: 3, accessories: 3, scenes: 2)]
+        [HomeSummary(id: "HOME-1", name: "Home", rooms: 3, accessories: 3, scenes: try await scenes(home: "Home", detail: false).count)]
     }
 
     func snapshot(home: String?, refresh: Bool) async throws -> [HomeDTO] {
-        [HomeDTO(id: "HOME-1", name: "Home", rooms: try await rooms(home: home), accessories: all, scenes: try await scenes(home: home))]
+        [HomeDTO(id: "HOME-1", name: "Home", rooms: try await rooms(home: home), accessories: all,
+                 scenes: try await scenes(home: home, detail: false))]
     }
 
     func rooms(home: String?) async throws -> [RoomDTO] {
@@ -123,12 +144,86 @@ actor FakeHome: HomeBackend {
         return all.flatMap(\.controllable).first { $0.id == id }!
     }
 
-    func scenes(home: String?) async throws -> [SceneDTO] {
-        [SceneDTO(id: "SC-1", name: "Good Night", home: "Home", kind: "sleep"), SceneDTO(id: "SC-2", name: "Movie", home: "Home", kind: "user")]
+    func scenes(home: String?, detail: Bool) async throws -> [SceneDTO] {
+        let name = try automationHomeName(home)
+        return sceneList.filter { $0.kind != "triggerOwned" && (name == nil || $0.home == name) }
+            .map { scene in
+                var response = scene
+                if !detail { response.actions = nil }
+                return response
+            }
+    }
+
+    func scene(id: String, home: String?) async throws -> SceneDTO {
+        let scenes = try await scenes(home: home, detail: true)
+        guard let scene = scenes.first(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) else {
+            throw APIError.notFound("No scene with id \(id)")
+        }
+        return scene
+    }
+
+    func putScene(_ ref: String, home: String?, actions: [SceneAccessoryActions], create: Bool) async throws -> SceneDTO {
+        let name = try automationHomeName(home)
+        let candidates = sceneList.filter { name == nil || $0.home == name }
+        let resolved: Named?
+        do {
+            resolved = try RefResolver.resolve(ref, in: candidates.map { Named(id: $0.id, name: $0.name, room: $0.home) }, kind: "scene")
+        } catch let error where error.status == 404 && create && UUID(uuidString: ref) == nil {
+            resolved = nil
+        }
+        let index = resolved.flatMap { named in sceneList.firstIndex { $0.id == named.id } }
+        var scene = index.map { sceneList[$0] }
+            ?? SceneDTO(id: UUID().uuidString, name: ref, home: name ?? "Home", kind: "user", actions: [])
+        guard scene.kind == "user" else { throw APIError.sceneProtected(scene.name) }
+        let accessories = all.filter { $0.home == scene.home }
+        let writes = try SceneEdits.writes(actions) { id in
+            accessories.first { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+        }
+        let current = scene.actions ?? []
+        let edits = SceneEdits.plan(writes, current: current) { index, write in
+            current[index].targetValue == write.value.json
+        }
+        var updated = current.map(Optional.some)
+        for edit in edits {
+            switch edit.operation {
+            case .add(let write): updated.append(try sceneAction(write))
+            case .update(let index, let write): updated[index] = try sceneAction(write)
+            case .remove(let index): updated[index] = nil
+            }
+        }
+        scene.actions = updated.compactMap { $0 }
+        if let index { sceneList[index] = scene } else { sceneList.append(scene) }
+        events.publish(HomeEvent(type: "homes", home: scene.home))
+        return scene
+    }
+
+    func deleteScene(id: String, home: String?) async throws {
+        let name = try automationHomeName(home)
+        guard let index = sceneList.firstIndex(where: {
+            $0.id.caseInsensitiveCompare(id) == .orderedSame && (name == nil || $0.home == name)
+        }) else { throw APIError.notFound("No scene with id \(id)") }
+        let scene = sceneList[index]
+        guard scene.kind == "user" else { throw APIError.sceneProtected(scene.name) }
+        sceneList.remove(at: index)
+        events.publish(HomeEvent(type: "homes", home: scene.home))
+    }
+
+    private func sceneAction(_ write: PlannedWrite) throws -> AutomationActionDTO {
+        for accessory in all {
+            for service in accessory.services {
+                if let characteristic = service.characteristics.first(where: { $0.id == write.characteristicId }) {
+                    return AutomationActionDTO(type: .characteristicWrite, characteristic: AutomationCharacteristicDTO(
+                        id: characteristic.id, type: characteristic.type, label: characteristic.label, serviceId: service.id,
+                        accessoryId: accessory.id, accessory: accessory.name, room: accessory.room
+                    ), targetValue: write.value.json)
+                }
+            }
+        }
+        throw APIError.notFound("No characteristic \(write.characteristicId)")
     }
 
     func runScene(_ ref: String, home: String?) async throws -> SceneDTO {
-        let list = try await scenes(home: home)
+        let list = try await scenes(home: home, detail: false)
         let named = try RefResolver.resolve(ref, in: list.map { Named(id: $0.id, name: $0.name) }, kind: "scene")
         ranScenes.append(named.id)
         return list.first { $0.id == named.id }!
