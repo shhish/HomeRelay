@@ -72,7 +72,19 @@ final class HomeKitStore: NSObject, HomeBackend {
         }
         if !homesLoaded { return BackendStatus(state: "starting") }
         if manager.homes.isEmpty { return BackendStatus(state: "noHomes") }
-        return BackendStatus(state: "ready")
+        // Say whether this Mac may change each home's setup (scenes, automations) and how
+        // its home hub is doing: HomeKit refuses configuration writes otherwise.
+        let homes = manager.homes.map { home -> String in
+            let admin = home.homeAccessControl(for: home.currentUser).isAdministrator
+            let hub: String = switch home.homeHubState {
+            case .connected: "connected"
+            case .disconnected: "disconnected"
+            case .notAvailable: "none"
+            @unknown default: "unknown"
+            }
+            return "\(home.name): admin \(admin), hub \(hub)"
+        }
+        return BackendStatus(state: "ready", detail: homes.joined(separator: "; "))
     }
 
     func homes() async throws -> [HomeSummary] {
@@ -1175,6 +1187,7 @@ extension HomeKitStore: HMHomeManagerDelegate, HMHomeDelegate, HMAccessoryDelega
             self.automationEnabled = self.automationEnabled.filter { triggerIds.contains($0.key) }
             self.refreshAttribution()
             Log.info("HomeKit has \(manager.homes.count) home(s), \(manager.homes.reduce(0) { $0 + $1.accessories.count }) accessories")
+            if let access = await self.status().detail { Log.info("HomeKit access: \(access)") }
             if first {
                 Task { await self.attach() }
                 await self.pollOnce(fullSweep: true)
