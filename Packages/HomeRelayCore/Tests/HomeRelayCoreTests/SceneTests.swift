@@ -79,6 +79,72 @@ import Testing
         ])
     }
 
+    @Test func replacesSceneAfterInPlaceConflictAndReturnsNewID() async throws {
+        let server = try await TestServer()
+        let original = try await createSceneForReplacement(server)
+        await server.home.simulateSceneConflict(.inPlace)
+
+        let (status, data) = try await server.request("PUT", path + "/" + original.id, body: replacementBody)
+        #expect(status == 200)
+        let replacement = try JSONDecoder().decode(SceneDTO.self, from: data)
+        #expect(replacement.id != original.id)
+        #expect(replacement.name == original.name)
+        #expect(replacement.actions?.map { $0.characteristic?.id } == ["C-ON", "C-BRI", "C-ACT"])
+        #expect(replacement.actions?.map(\.targetValue) == [.bool(true), .int(43), .int(1)])
+        #expect(try await server.request("GET", path + "/" + original.id).0 == 404)
+        let (getStatus, getData) = try await server.request("GET", path + "/" + replacement.id)
+        #expect(getStatus == 200)
+        #expect(try JSONDecoder().decode(SceneDTO.self, from: getData) == replacement)
+        #expect(try await server.home.scenes(home: nil, detail: false).map(\.id) == ["SC-1", "SC-2", replacement.id])
+    }
+
+    @Test(arguments: [FakeHome.SceneConflict.populate, .rename, .removeOriginal])
+    func failedReplacementCleansUpAndKeepsOriginal(_ conflict: FakeHome.SceneConflict) async throws {
+        let server = try await TestServer()
+        let original = try await createSceneForReplacement(server)
+        await server.home.simulateSceneConflict(conflict)
+
+        let (status, data) = try await server.request("PUT", path + "/" + original.id, body: replacementBody)
+        #expect(status == 502)
+        #expect(try code(data) == "scene_edit_failed")
+        let envelope = try JSONDecoder().decode([String: [String: String]].self, from: data)
+        let message = try #require(envelope["error"]?["message"])
+        #expect(message.contains("Scene replacement failed"))
+        #expect(message.contains("HMErrorDomain 1"))
+        switch conflict {
+        case .populate: #expect(message.contains("Fake HomeKit rejected the fan action"))
+        case .rename: #expect(message.contains("Fake HomeKit rejected renaming the replacement"))
+        case .removeOriginal: #expect(message.contains("Fake HomeKit rejected removing the original"))
+        case .inPlace: Issue.record("Expected a replacement failure")
+        }
+        #expect(try await server.home.scene(id: original.id, home: nil) == original)
+        #expect(try await server.home.scenes(home: nil, detail: false).map(\.id) == ["SC-1", "SC-2", original.id])
+    }
+
+    @Test func conflictPreservesScenesWithUnsupportedActions() async throws {
+        let server = try await TestServer()
+        let original = try await server.home.scene(id: "SC-2", home: nil)
+        await server.home.simulateSceneConflict(.inPlace)
+        let body = #"{"actions":[{"accessoryId":"FAN-1","values":{"on":true}}]}"#
+
+        let (status, data) = try await server.request("PUT", path + "/SC-2", body: body)
+        #expect(status == 502)
+        #expect(try code(data) == "scene_edit_failed")
+        #expect(try await server.home.scene(id: "SC-2", home: nil) == original)
+        #expect(try await server.home.scenes(home: nil, detail: false).map(\.id) == ["SC-1", "SC-2"])
+    }
+
+    private var replacementBody: String {
+        #"{"actions":[{"accessoryId":"LAMP-1","values":{"on":true,"brightness":43}},{"accessoryId":"FAN-1","values":{"on":true}}]}"#
+    }
+
+    private func createSceneForReplacement(_ server: TestServer) async throws -> SceneDTO {
+        let body = #"{"actions":[{"accessoryId":"LAMP-1","values":{"on":true}}],"create":true}"#
+        let (status, data) = try await server.request("PUT", path + "/Studio%20Evening", body: body)
+        try #require(status == 200)
+        return try JSONDecoder().decode(SceneDTO.self, from: data)
+    }
+
     @Test(arguments: [
         #"{"actions":[{"accessoryId":"LAMP-1","values":{"on":true}},{"accessoryId":"FAN-1","values":{"active":"wrong"}}]}"#,
         #"{"actions":[{"accessoryId":"LAMP-1","values":{"brightness":[]}}]}"#,
@@ -154,7 +220,7 @@ import Testing
     let edits = SceneEdits.plan(writes, current: current) { _, _ in false }
     var applied: [String] = []
     do {
-        try await SceneEdits.apply(edits) { operation in
+        try await SceneEdits.apply(edits, detail: { _ in "accessory=\"Desk Lamp\"" }) { operation in
             switch operation {
             case .add(let write): applied.append(write.characteristicId)
             case .update: throw APIError.deviceFailed("update rejected")
@@ -165,6 +231,7 @@ import Testing
     } catch {
         #expect(error.status == 502)
         #expect(error.code == "scene_edit_failed")
+        #expect(error.message.contains("Failed at: update on (on) [accessory=\"Desk Lamp\"]"))
         #expect(error.message.contains("Applied: add active (active)."))
         #expect(error.message.contains("Not applied: update on (on), remove brightness (brightness)"))
     }

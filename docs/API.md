@@ -12,7 +12,7 @@ HomeRelay serves Apple Home on the local network from the Mac mini, so any devic
 
 Wherever a path takes `{ref}`, use an id or a name:
 
-- Ids are HomeKit UUIDs and never change. Prefer them in firmware.
+- Ids are HomeKit UUIDs. A scene can receive a new id when PUT replaces its HomeKit action set. Prefer ids in firmware and retain the id returned by a scene PUT.
 - Names match case-insensitively. If two accessories share a name, use `Room/Name` (URL-encoded, so `Office%2FDesk%20Lamp`), or you get `409 ambiguous` listing each candidate as `Room/Name (id)`. Twins in the same room need their id.
 - `?home=` (id or name) narrows to one home. Without it, every home is searched.
 
@@ -123,8 +123,9 @@ For example, `PUT /scenes/Studio%20Evening?home=Demo%20Home` with a control toke
 - PUT returns `200` with the detailed scene. Names match case-insensitively. Use the scene id or `?home=` to resolve an ambiguous name. Set `create: true` to create a missing scene by name. If HomeRelay sees several homes, choose the home with `?home=` when creating. A missing id or a missing name without `create: true` returns `404 not_found`.
 - Each `accessoryId` must be an id in the scene's home. The same friendly names, aliases and coercion rules as accessory writes apply. HomeRelay validates the entire request before changing the scene. Invalid values and duplicate targets return `422 invalid_value`, including aliases that resolve to the same characteristic.
 - PUT adds and updates actions before removing obsolete characteristic writes. Use `"actions": []` to clear all characteristic writes. Actions of unknown types stay in the scene. Editing a scene leaves accessory values alone until the scene runs.
+- If HomeKit rejects an in-place edit with `alreadyExists`, HomeRelay can rebuild the scene under its original name. A successful rebuild returns the replacement's new `id`. Clients should use that id for future calls. HomeRelay skips replacement for scenes that contain actions it cannot copy or that an automation references.
 - PUT and DELETE return `403 scene_protected` for built-in scenes (wake up, sleep, arrive and leave) and for trigger-owned action sets. A read token gets `403 forbidden`. A second scene edit in the same home while one is in progress returns `409 scene_busy`.
-- If HomeKit rejects an edit, HomeRelay stops and returns `502 scene_edit_failed`. The message lists the changes HomeKit accepted and the changes still pending, including the failed operation. Use GET to check the scene before retrying. Successful PUT or DELETE and partial edits that changed a scene publish a `homes` event.
+- If HomeKit rejects an edit and recovery fails, HomeRelay returns `502 scene_edit_failed`. The message lists the failed operation, any in-place changes HomeKit accepted, and any replacement or cleanup failure. Failed action edits include the HomeKit characteristic type, service type and accessory name when available. Use GET to check the scene before retrying. Successful PUT or DELETE and partial edits that changed a scene publish a `homes` event.
 
 ## Automations
 

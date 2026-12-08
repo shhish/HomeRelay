@@ -3,6 +3,16 @@ import Foundation
 
 /// In-memory home with a dimmable lamp, a fan that uses `active`, a lock and two scenes.
 actor FakeHome: HomeBackend {
+    enum SceneConflict: Sendable {
+        case inPlace, populate, rename, removeOriginal
+    }
+
+    private var sceneConflict: SceneConflict?
+
+    func simulateSceneConflict(_ conflict: SceneConflict) {
+        sceneConflict = conflict
+    }
+
     var lamp = FakeHome.makeLamp(on: false, brightness: 30)
     var fanActive = 0
     var lockTarget = 1
@@ -172,7 +182,7 @@ actor FakeHome: HomeBackend {
             resolved = nil
         }
         let index = resolved.flatMap { named in sceneList.firstIndex { $0.id == named.id } }
-        var scene = index.map { sceneList[$0] }
+        let scene = index.map { sceneList[$0] }
             ?? SceneDTO(id: UUID().uuidString, name: ref, home: name ?? "Home", kind: "user", actions: [])
         guard scene.kind == "user" else { throw APIError.sceneProtected(scene.name) }
         let accessories = all.filter { $0.home == scene.home }
@@ -184,17 +194,73 @@ actor FakeHome: HomeBackend {
             current[index].targetValue == write.value.json
         }
         var updated = current.map(Optional.some)
-        for edit in edits {
-            switch edit.operation {
-            case .add(let write): updated.append(try sceneAction(write))
+        let conflict = index == nil ? nil : sceneConflict
+        sceneConflict = nil
+        var sceneID = scene.id
+        try await SceneEdits.apply(edits, recover: { error in
+            let ns = error as NSError
+            guard let conflict, ns.domain == "HMErrorDomain", ns.code == 1 else { return false }
+            sceneID = try await replaceScene(scene, writes: writes, conflict: conflict)
+            return true
+        }) { operation in
+            switch operation {
+            case .add(let write):
+                if conflict != nil { throw NSError(domain: "HMErrorDomain", code: 1) }
+                updated.append(try sceneAction(write))
             case .update(let index, let write): updated[index] = try sceneAction(write)
             case .remove(let index): updated[index] = nil
             }
+            if let index = sceneList.firstIndex(where: { $0.id == scene.id }) {
+                sceneList[index].actions = updated.compactMap { $0 }
+            }
         }
-        scene.actions = updated.compactMap { $0 }
-        if let index { sceneList[index] = scene } else { sceneList.append(scene) }
+        if index == nil {
+            var created = scene
+            created.actions = updated.compactMap { $0 }
+            sceneList.append(created)
+        }
         events.publish(HomeEvent(type: "homes", home: scene.home))
-        return scene
+        return try await self.scene(id: sceneID, home: scene.home)
+    }
+
+    private func replaceScene(_ scene: SceneDTO, writes: [PlannedWrite], conflict: SceneConflict) async throws -> String {
+        try await SceneEdits.replace(
+            scene.id, named: scene.name,
+            validateOriginal: {
+                if scene.actions?.contains(where: { $0.type != .characteristicWrite }) == true {
+                    throw APIError.deviceFailed("The original scene contains actions HomeRelay cannot copy")
+                }
+            },
+            create: { name in
+                let id = UUID().uuidString
+                sceneList.append(SceneDTO(id: id, name: name, home: scene.home, kind: "user", actions: []))
+                return id
+            },
+            populate: { id in
+                let index = sceneList.firstIndex { $0.id == id }!
+                for write in writes {
+                    if conflict == .populate, write.characteristicId == "C-ACT" {
+                        throw APIError.deviceFailed("Fake HomeKit rejected the fan action")
+                    }
+                    sceneList[index].actions?.append(try sceneAction(write))
+                }
+            },
+            rename: { id, name in
+                if conflict == .rename, id != scene.id, name == scene.name {
+                    throw APIError.deviceFailed("Fake HomeKit rejected renaming the replacement")
+                }
+                guard !sceneList.contains(where: { $0.home == scene.home && $0.name == name }) else {
+                    throw APIError.deviceFailed("Scene name already exists")
+                }
+                sceneList[sceneList.firstIndex { $0.id == id }!].name = name
+            },
+            remove: { id in
+                if conflict == .removeOriginal, id == scene.id {
+                    throw APIError.deviceFailed("Fake HomeKit rejected removing the original")
+                }
+                sceneList.removeAll { $0.id == id }
+            }
+        )
     }
 
     func deleteScene(id: String, home: String?) async throws {

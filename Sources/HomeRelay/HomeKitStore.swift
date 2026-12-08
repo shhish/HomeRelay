@@ -192,7 +192,7 @@ final class HomeKitStore: NSObject, HomeBackend {
                 publishHomes(h)
             }
         }
-        let set: HMActionSet
+        var set: HMActionSet
         var prior: [String] = []
         if let existing {
             set = existing
@@ -205,16 +205,44 @@ final class HomeKitStore: NSObject, HomeBackend {
             changed = true
             prior.append("create scene '\(name)' (\(set.uniqueIdentifier.uuidString))")
         }
-        try await SceneEdits.apply(edits, after: prior) { operation in
+        let actionDetail: (SceneEdit.Operation) -> String? = { operation in
             switch operation {
             case .add(let write):
-                guard let id = UUID(uuidString: write.characteristicId), let found = findCharacteristic(id, in: h) else {
-                    throw APIError.notFound("Characteristic \(write.characteristicId) is no longer available")
-                }
-                let action = HMCharacteristicWriteAction<NSCopying>(
-                    characteristic: found.characteristic, targetValue: Self.sceneTarget(write.value)
-                )
-                try await set.addAction(action)
+                guard let id = UUID(uuidString: write.characteristicId),
+                      let found = self.findCharacteristic(id, in: h) else { return nil }
+                return Self.sceneActionDetail(found.characteristic, accessory: found.accessory)
+            case .update(let index, _), .remove(let index):
+                guard let action = old[index] as? HMCharacteristicWriteAction<NSCopying> else { return nil }
+                return Self.sceneActionDetail(action.characteristic)
+            }
+        }
+        let originalName = set.name
+        try await SceneEdits.apply(edits, after: prior, detail: actionDetail, recover: { error in
+            guard let existing, Self.isSceneActionConflict(error) else { return false }
+            let replacementEdits = SceneEdits.plan(writes, current: []) { _, _ in false }
+            set = try await SceneEdits.replace(
+                existing, named: originalName,
+                validateOriginal: { try self.requireReplaceableScene(existing, in: h) },
+                create: { name in
+                    let replacement = try await h.addActionSet(named: name)
+                    changed = true
+                    return replacement
+                },
+                populate: { replacement in
+                    try await SceneEdits.apply(replacementEdits, detail: actionDetail) { operation in
+                        if case .add(let write) = operation {
+                            try await self.addSceneAction(write, to: replacement, in: h)
+                        }
+                    }
+                },
+                rename: { try await $0.updateName($1) },
+                remove: { try await h.removeActionSet($0) }
+            )
+            return true
+        }) { operation in
+            switch operation {
+            case .add(let write):
+                try await addSceneAction(write, to: set, in: h, reconcileConflict: existing != nil)
             case .update(let index, let write):
                 guard let action = old[index] as? HMCharacteristicWriteAction<NSCopying> else {
                     throw APIError.deviceFailed("Existing action is no longer a characteristic write")
@@ -350,6 +378,20 @@ final class HomeKitStore: NSObject, HomeBackend {
         guard scene.actionSetType == HMActionSetTypeUserDefined else { throw APIError.sceneProtected(scene.name) }
     }
 
+    private func requireReplaceableScene(_ scene: HMActionSet, in home: HMHome) throws {
+        try requireUserScene(scene)
+        let id = scene.uniqueIdentifier
+        guard home.actionSets.contains(where: { $0.uniqueIdentifier == id }) else {
+            throw APIError.notFound("The original scene is no longer in the home")
+        }
+        guard !home.triggers.contains(where: { $0.actionSets.contains(where: { $0.uniqueIdentifier == id }) }) else {
+            throw APIError.deviceFailed("An automation references the original scene")
+        }
+        guard scene.actions.allSatisfy({ $0 is HMCharacteristicWriteAction<NSCopying> }) else {
+            throw APIError.deviceFailed("The original scene contains actions HomeRelay cannot copy")
+        }
+    }
+
     private func beginSceneWrite(in home: HMHome) throws {
         guard sceneWrites.insert(home.uniqueIdentifier).inserted else {
             throw APIError(status: 409, code: "scene_busy", message: "A scene edit is already in progress in '\(home.name)'")
@@ -406,6 +448,37 @@ final class HomeKitStore: NSObject, HomeBackend {
         case .double(let value): NSNumber(value: value)
         case .string(let value): value as NSString
         }
+    }
+
+    private func addSceneAction(
+        _ write: PlannedWrite, to set: HMActionSet, in home: HMHome, reconcileConflict: Bool = false
+    ) async throws {
+        guard let id = UUID(uuidString: write.characteristicId), let found = findCharacteristic(id, in: home) else {
+            throw APIError.notFound("Characteristic \(write.characteristicId) is no longer available")
+        }
+        let value = Self.sceneTarget(write.value)
+        let action = HMCharacteristicWriteAction<NSCopying>(characteristic: found.characteristic, targetValue: value)
+        do {
+            try await set.addAction(action)
+        } catch where reconcileConflict && Self.isSceneActionConflict(error) {
+            // The set may have gained a write since the edit was planned.
+            guard let current = set.actions.lazy.compactMap({ $0 as? HMCharacteristicWriteAction<NSCopying> })
+                .first(where: { $0.characteristic.uniqueIdentifier == id }) else { throw error }
+            if (current.targetValue as? NSObject) != value {
+                try await current.updateTargetValue(value)
+            }
+        }
+    }
+
+    private static func isSceneActionConflict(_ error: any Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == HMErrorDomain && ns.code == HMError.Code.alreadyExists.rawValue
+    }
+
+    private static func sceneActionDetail(_ characteristic: HMCharacteristic, accessory: HMAccessory? = nil) -> String {
+        let service = characteristic.service
+        let name = (accessory ?? service?.accessory).map { String($0.name.prefix(80)).debugDescription } ?? "unknown"
+        return "characteristicType=\(characteristic.characteristicType), serviceType=\(service?.serviceType ?? "unknown"), accessory=\(name)"
     }
 
     /// Refreshes readable values on reachable accessories. Values HomeKit keeps

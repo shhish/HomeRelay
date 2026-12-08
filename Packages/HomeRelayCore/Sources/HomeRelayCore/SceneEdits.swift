@@ -74,6 +74,8 @@ public enum SceneEdits {
 
     public static func apply(
         _ edits: [SceneEdit], after prior: [String] = [], isolation: isolated (any Actor)? = #isolation,
+        detail: (SceneEdit.Operation) -> String? = { _ in nil },
+        recover: (any Error) async throws -> Bool = { _ in false },
         perform: (SceneEdit.Operation) async throws -> Void
     ) async throws(APIError) {
         var applied = prior
@@ -82,18 +84,100 @@ public enum SceneEdits {
                 try await perform(edit.operation)
                 applied.append(edit.description)
             } catch {
-                throw failure(error, applied: applied, pending: edits[index...].map(\.description))
+                let original = failure(error, applied: applied, pending: edits[index...].map(\.description),
+                                       detail: detail(edit.operation))
+                do {
+                    if try await recover(error) { return }
+                } catch {
+                    throw APIError(status: 502, code: "scene_edit_failed",
+                                   message: "Scene replacement failed. \(describe(error)). In-place edit failed. \(original.message)")
+                }
+                throw original
             }
         }
     }
 
-    public static func failure(_ error: any Error, applied: [String], pending: [String]) -> APIError {
+    public static func replace<Scene: Sendable>(
+        _ original: Scene, named name: String, isolation: isolated (any Actor)? = #isolation,
+        validateOriginal: () throws -> Void,
+        create: (String) async throws -> Scene,
+        populate: (Scene) async throws -> Void,
+        rename: (Scene, String) async throws -> Void,
+        remove: (Scene) async throws -> Void
+    ) async throws(APIError) -> Scene {
+        let stagingName = "HomeRelay \(UUID().uuidString.prefix(12))"
+        let backupName = "HomeRelay \(UUID().uuidString.prefix(12))"
+        var step = "validate the original scene"
+        var staging: Scene?
+        var originalRenamed = false
+        var stagingRenamed = false
+        do {
+            try validateOriginal()
+            step = "create a temporary scene"
+            let replacement = try await create(stagingName)
+            staging = replacement
+            step = "populate the temporary scene"
+            try await populate(replacement)
+
+            // HomeKit requires unique names. Keep the original intact until
+            // the replacement is named, so a rename failure can be rolled back.
+            step = "prepare to rename the original scene"
+            try validateOriginal()
+            step = "rename the original scene temporarily"
+            try await rename(original, backupName)
+            originalRenamed = true
+            step = "rename the replacement to the original name"
+            try await rename(replacement, name)
+            stagingRenamed = true
+            step = "remove the original scene"
+            try validateOriginal()
+            try await remove(original)
+            return replacement
+        } catch {
+            var message = "Could not \(step). \(describe(error))"
+            if let staging {
+                do {
+                    try await retryCleanup { try await remove(staging) }
+                    stagingRenamed = false
+                } catch {
+                    let remainingName = stagingRenamed ? name : stagingName
+                    message += ". Could not remove replacement '\(remainingName)'. \(describe(error))"
+                }
+            }
+            if originalRenamed {
+                if stagingRenamed {
+                    message += ". Original scene remains under '\(backupName)'"
+                } else {
+                    do {
+                        try await retryCleanup { try await rename(original, name) }
+                    } catch {
+                        message += ". Could not restore original name from '\(backupName)'. \(describe(error))"
+                    }
+                }
+            }
+            throw APIError(status: 502, code: "scene_edit_failed", message: message)
+        }
+    }
+
+    private static func retryCleanup(
+        isolation: isolated (any Actor)? = #isolation, _ operation: () async throws -> Void
+    ) async throws {
+        do { try await operation() } catch { try await operation() }
+    }
+
+    public static func failure(_ error: any Error, applied: [String], pending: [String], detail: String? = nil) -> APIError {
         let completed = applied.isEmpty ? "none" : applied.joined(separator: ", ")
-        let ns = error as NSError
+        let failed = (pending.first ?? "?") + (detail.map { " [\($0)]" } ?? "")
         // Lead with HomeKit's own error so a truncated log line still says why.
         return APIError(
             status: 502, code: "scene_edit_failed",
-            message: "HomeKit \(ns.domain) \(ns.code): \(error.localizedDescription). Failed at: \(pending.first ?? "?"). Applied: \(completed). Not applied: \(pending.joined(separator: ", "))"
+            message: "\(describe(error)). Failed at: \(failed). Applied: \(completed). Not applied: \(pending.joined(separator: ", "))"
         )
+    }
+
+    private static func describe(_ error: any Error) -> String {
+        if let api = error as? APIError { return api.message }
+        let ns = error as NSError
+        return "HomeKit \(ns.domain) \(ns.code): \(ns.localizedDescription)"
     }
 }
