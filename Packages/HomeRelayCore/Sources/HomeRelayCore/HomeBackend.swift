@@ -19,6 +19,7 @@ public protocol HomeBackend: Sendable {
     func scenes(home: String?) async throws -> [SceneDTO]
     func runScene(_ ref: String, home: String?) async throws -> SceneDTO
     func automations(home: String?, enabled: Bool?) async throws -> [AutomationDTO]
+    func automation(id: String, home: String?) async throws -> AutomationDTO
     func setAutomationEnabled(id: String, home: String?, enabled: Bool) async throws -> AutomationDTO
 }
 

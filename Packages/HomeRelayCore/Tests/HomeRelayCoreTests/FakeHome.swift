@@ -139,14 +139,23 @@ actor FakeHome: HomeBackend {
         return automationList.filter { (name == nil || $0.home == name) && (enabled == nil || $0.enabled == enabled) }
     }
 
+    func automation(id: String, home: String?) async throws -> AutomationDTO {
+        automationList[try automationIndex(id: id, home: home)]
+    }
+
     func setAutomationEnabled(id: String, home: String?, enabled: Bool) async throws -> AutomationDTO {
+        let index = try automationIndex(id: id, home: home)
+        lastWriteContext = (RequestContext.caller, RequestContext.cause)
+        automationList[index].enabled = enabled
+        return automationList[index]
+    }
+
+    private func automationIndex(id: String, home: String?) throws -> Int {
         let name = try automationHomeName(home)
         guard let index = automationList.firstIndex(where: {
             $0.id.caseInsensitiveCompare(id) == .orderedSame && (name == nil || $0.home == name)
         }) else { throw APIError.notFound("No automation with id \(id)") }
-        lastWriteContext = (RequestContext.caller, RequestContext.cause)
-        automationList[index].enabled = enabled
-        return automationList[index]
+        return index
     }
 
     private func automationHomeName(_ ref: String?) throws -> String? {

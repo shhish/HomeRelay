@@ -43,7 +43,7 @@ public final class History: @unchecked Sendable {
         public var batch = 500
         /// Refuse a directory on the boot volume (the app sets this; tests can't).
         public var requireSeparateVolume = false
-        public var rawMonths = 24
+        public var rawMonths = 60
         public var fiveMinuteDays = 5 * 366
         public var backupsKept = 7
         /// Local hour after which the daily retention and backup run.
@@ -90,6 +90,10 @@ public final class History: @unchecked Sendable {
         public var value: Double?
         public var text: String?
         public var origin: String?
+        public var via: ChangeVia?
+        public var by: String?
+        public var cause: String?
+        public var automation: AutomationReference?
     }
 
     public struct SeriesHistory: Codable, Sendable, Equatable {
@@ -168,7 +172,7 @@ public final class History: @unchecked Sendable {
 
     // Only touched on `queue`.
     private var rollups: SQLiteDB?
-    private var months: [String: SQLiteDB] = [:]
+    private var months: [String: (db: SQLiteDB, hasAttribution: Bool)] = [:]
     private var catalog: [String: SeriesRecord] = [:]
     private var spans: [UpSpan] = []
     /// Session rows learned this run, written in the same transaction as the
@@ -300,6 +304,7 @@ public final class History: @unchecked Sendable {
             }
             try db.run("INSERT OR IGNORE INTO meta(key, value) VALUES ('store_id', ?), ('schema', '1'), ('day_zone', ?)",
                        [.text(log.storeId), .text(zone.identifier)])
+            _ = try monthDB(Self.month(Self.ms(clock())), create: false, migrate: true)
             rollups = db
             try loadCatalog()
             try reclassify()
@@ -442,7 +447,10 @@ public final class History: @unchecked Sendable {
             for (month, monthRows) in byMonth.sorted(by: { $0.key < $1.key }) {
                 let file = try monthDB(month, create: true)!
                 try file.transaction {
-                    let sample = try file.prepare("INSERT OR IGNORE INTO samples(series_id, ts_ms, value, value_text, origin, seq) VALUES (?, ?, ?, ?, ?, ?)")
+                    let sample = try file.prepare("""
+                        INSERT OR IGNORE INTO samples(series_id, ts_ms, value, value_text, origin, seq, via, actor, cause, automation_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """)
                     let reach = try file.prepare("INSERT OR IGNORE INTO reachability(accessory_id, ts_ms, reachable, seq) VALUES (?, ?, ?, ?)")
                     for row in monthRows {
                         let e = row.event
@@ -454,6 +462,8 @@ public final class History: @unchecked Sendable {
                             try sample.bind([
                                 .int(series.id), .int(row.tsMs), .optionalReal(point.value),
                                 .optional(point.text), .int(Self.originCode(e.origin)), .int(row.seq),
+                                .optional(e.via?.rawValue), .optional(e.attributedAutomation?.name ?? e.by),
+                                .optional(e.cause), .optional(e.attributedAutomation?.id),
                             ])
                             while try sample.step() {}
                             for step in BucketStep.allCases {
@@ -544,7 +554,8 @@ public final class History: @unchecked Sendable {
             let end = key.step.end(of: key.bucket, in: zone)
             let prior = try rawPrior(series.id, before: key.bucket)
             let points = try rawPoints(series.id, from: key.bucket, to: end)
-            let row = Rollup.compute(kind: series.kind, start: key.bucket, end: end, prior: prior, points: points.map(\.point), up: spans)
+            let row = Rollup.compute(kind: series.kind, start: key.bucket, end: end, prior: prior,
+                                     points: points.map(\.historyPoint), up: spans)
             if row.n == 0 {
                 try db.run("DELETE FROM \(key.step.table) WHERE series_id = ? AND bucket_ms = ?", [.int(series.id), .int(key.bucket)])
                 continue
@@ -564,8 +575,15 @@ public final class History: @unchecked Sendable {
 
     // MARK: - Raw files
 
-    private func monthDB(_ month: String, create: Bool) throws -> SQLiteDB? {
-        if let open = months[month] { return open }
+    private func monthDB(_ month: String, create: Bool, migrate: Bool = false) throws -> SQLiteDB? {
+        let needsAttribution = create || migrate
+        if let open = months[month] {
+            if needsAttribution && !open.hasAttribution {
+                try Self.migrateAttribution(open.db)
+                months[month]?.hasAttribution = true
+            }
+            return open.db
+        }
         guard let dir else { return nil }
         let url = dir.appending(path: "history/raw/\(month).sqlite")
         if !create, !FileManager.default.fileExists(atPath: url.path) { return nil }
@@ -575,21 +593,40 @@ public final class History: @unchecked Sendable {
             PRAGMA synchronous = NORMAL;
             CREATE TABLE IF NOT EXISTS samples (
                 series_id INTEGER NOT NULL, ts_ms INTEGER NOT NULL, value REAL, value_text TEXT, origin INTEGER NOT NULL,
-                seq INTEGER NOT NULL, PRIMARY KEY (series_id, ts_ms, seq)) WITHOUT ROWID;
+                seq INTEGER NOT NULL, via TEXT, actor TEXT, cause TEXT, automation_id TEXT,
+                PRIMARY KEY (series_id, ts_ms, seq)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS reachability (
                 accessory_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, reachable INTEGER NOT NULL, seq INTEGER NOT NULL,
                 PRIMARY KEY (accessory_id, ts_ms, seq)) WITHOUT ROWID;
             """)
+        let missing = try Self.missingAttributionColumns(db)
+        if needsAttribution && !missing.isEmpty { try Self.migrateAttribution(db) }
         // Keep the months in use (normally this one and the last) open.
         if months.count >= 4, let oldest = months.keys.sorted().first { months[oldest] = nil }
-        months[month] = db
+        months[month] = (db, needsAttribution || missing.isEmpty)
         return db
     }
 
+    private static func missingAttributionColumns(_ db: SQLiteDB) throws -> [String] {
+        let info = try db.prepare("PRAGMA table_info(samples)")
+        var columns: Set<String> = []
+        while try info.step() { if let name = info.text(1) { columns.insert(name) } }
+        return ["via", "actor", "cause", "automation_id"].filter { !columns.contains($0) }
+    }
+
+    private static func migrateAttribution(_ db: SQLiteDB) throws {
+        try db.transaction {
+            for column in try missingAttributionColumns(db) {
+                try db.exec("ALTER TABLE samples ADD COLUMN \(column) TEXT")
+            }
+        }
+    }
+
     private struct RawRow: Sendable {
-        var point: HistoryPoint
-        var origin: Int64
+        var point: RawPoint
         var seq: Int64
+
+        var historyPoint: HistoryPoint { HistoryPoint(ts: point.t, value: point.value, text: point.text) }
     }
 
     private func rawPoints(_ series: Int64, from: Int64, to: Int64, limit: Int? = nil, throughSeq: Int64 = .max) throws -> [RawRow] {
@@ -597,10 +634,20 @@ public final class History: @unchecked Sendable {
         for month in Self.months(from: from, to: to - 1) {
             if let limit, out.count >= limit { break }
             guard let db = try monthDB(month, create: false) else { continue }
-            let stmt = try db.prepare("SELECT ts_ms, value, value_text, origin, seq FROM samples WHERE series_id = ? AND ts_ms >= ? AND ts_ms < ? AND seq <= ? ORDER BY ts_ms, seq LIMIT ?")
+            let attribution = months[month]?.hasAttribution == true ? "via, actor, cause, automation_id" : "NULL, NULL, NULL, NULL"
+            let stmt = try db.prepare("""
+                SELECT ts_ms, value, value_text, origin, seq, \(attribution) FROM samples
+                WHERE series_id = ? AND ts_ms >= ? AND ts_ms < ? AND seq <= ? ORDER BY ts_ms, seq LIMIT ?
+                """)
             try stmt.bind([.int(series), .int(from), .int(to), .int(throughSeq), .int(limit.map { Int64($0 - out.count) } ?? -1)])
             while try stmt.step() {
-                out.append(RawRow(point: HistoryPoint(ts: stmt.int(0), value: stmt.isNull(1) ? nil : stmt.real(1), text: stmt.text(2)), origin: stmt.int(3), seq: stmt.int(4)))
+                let actor = stmt.text(6)
+                let automationId = stmt.text(8)
+                let automation = automationId.flatMap { id in actor.map { AutomationReference(id: id, name: $0) } }
+                let point = RawPoint(t: stmt.int(0), value: stmt.isNull(1) ? nil : stmt.real(1), text: stmt.text(2),
+                                     origin: Self.originName(stmt.int(3)), via: stmt.text(5).flatMap(ChangeVia.init(rawValue:)),
+                                     by: automationId == nil ? actor : nil, cause: stmt.text(7), automation: automation)
+                out.append(RawRow(point: point, seq: stmt.int(4)))
             }
         }
         return out
@@ -688,13 +735,16 @@ public final class History: @unchecked Sendable {
             var known = Set(raw[i].map(\.seq))
             var combined = raw[i]
             for row in tail where known.insert(row.seq).inserted {
-                combined.append(RawRow(point: HistoryPoint(ts: row.tsMs, json: row.event.value), origin: Self.originCode(row.event.origin), seq: row.seq))
+                let event = row.event
+                let value = HistoryPoint(ts: row.tsMs, json: event.value)
+                let point = RawPoint(t: value.ts, value: value.value, text: value.text,
+                                     origin: Self.originName(Self.originCode(event.origin)), via: event.via,
+                                     by: event.by, cause: event.cause, automation: event.attributedAutomation)
+                combined.append(RawRow(point: point, seq: row.seq))
             }
-            combined.sort { ($0.point.ts, $0.seq) < ($1.point.ts, $1.seq) }
+            combined.sort { ($0.point.t, $0.seq) < ($1.point.t, $1.seq) }
             merged.series[i].truncated = combined.count > Self.rawPointLimit ? true : nil
-            merged.series[i].points = combined.prefix(Self.rawPointLimit).map {
-                RawPoint(t: $0.point.ts, value: $0.point.value, text: $0.point.text, origin: Self.originName($0.origin))
-            }
+            merged.series[i].points = combined.prefix(Self.rawPointLimit).map(\.point)
         }
         return merged
     }
@@ -755,7 +805,7 @@ public final class History: @unchecked Sendable {
             let end = step.end(of: bucket, in: zone)
             if end > now, bucket <= now {
                 // The bucket in progress: stored rows hold the value to its end, so count only time so far.
-                let points = try rawPoints(r.id, from: bucket, to: now + 1).map(\.point)
+                let points = try rawPoints(r.id, from: bucket, to: now + 1).map(\.historyPoint)
                 let start = try rawPrior(r.id, before: bucket) ?? prior
                 out.append(Rollup.compute(kind: r.kind, start: bucket, end: now, prior: start, points: points, up: spans))
             } else if let row = stored[bucket] {

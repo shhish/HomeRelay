@@ -97,7 +97,7 @@ struct HistoryRegressionTests {
             CREATE VIEW samples AS
             SELECT series_id, ts_ms,
               CASE WHEN seq > \(History.rawPointLimit + 1) THEN abs(-9223372036854775808) ELSE value END AS value,
-              value_text, origin, seq FROM stored_samples;
+              value_text, origin, seq, via, actor, cause, automation_id FROM stored_samples;
             """)
         let cold = try SQLiteDB(path: f.disk.appending(path: "history/rollups.sqlite").path)
         try cold.run("UPDATE meta SET value = ? WHERE key = 'archived_seq'", [.text(String(count))])

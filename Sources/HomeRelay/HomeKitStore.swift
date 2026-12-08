@@ -15,6 +15,7 @@ final class HomeKitStore: NSObject, HomeBackend {
     private var homesLoaded = false
     /// Last enabled state reported for each trigger. HomeKit also notifies for other trigger edits.
     private var automationEnabled: [UUID: Bool] = [:]
+    private var attribution = ChangeAttribution()
     /// Characteristics with a notification request in flight.
     private var enabling: Set<UUID> = []
     private var attachTask: Task<Void, Never>?
@@ -154,14 +155,27 @@ final class HomeKitStore: NSObject, HomeBackend {
         guard let (h, scene) = all.first(where: { $0.1.uniqueIdentifier.uuidString == named.id }) else {
             throw APIError.notFound("Scene vanished: \(ref)")
         }
-        try await Self.withTimeout(Self.writeTimeout, "Running '\(scene.name)'") {
-            try await h.executeActionSet(scene)
+        let targets = scene.actions.compactMap { action -> (HMCharacteristic, JSONValue?)? in
+            guard let write = action as? HMCharacteristicWriteAction<NSCopying> else { return nil }
+            return (write.characteristic, Self.json(write.targetValue, format: write.characteristic.metadata?.format))
+        }
+        let request = UUID()
+        let now = ContinuousClock.now
+        for (characteristic, value) in targets {
+            rememberTarget(characteristic, value: value, request: request, at: now)
+        }
+        do {
+            try await Self.withTimeout(Self.writeTimeout, "Running '\(scene.name)'") {
+                try await h.executeActionSet(scene)
+            }
+        } catch {
+            attribution.discardRequest(request)
+            throw error
         }
         // HomeKit does not notify the app that ran a scene, so report the
         // targets the scene set.
-        for case let action as HMCharacteristicWriteAction<NSCopying> in scene.actions {
-            publishChange(action.characteristic, value: Self.json(action.targetValue, format: action.characteristic.metadata?.format),
-                          origin: "scene", scene: scene.name)
+        for (characteristic, value) in targets {
+            publishChange(characteristic, value: value, origin: "scene", scene: scene.name)
         }
         Log.info("Ran scene \(scene.name)")
         return SceneDTO(id: named.id, name: scene.name, home: h.name, kind: HomeKitNames.sceneKind(scene.actionSetType))
@@ -173,16 +187,18 @@ final class HomeKitStore: NSObject, HomeBackend {
         }
     }
 
+    func automation(id: String, home: String?) async throws -> AutomationDTO {
+        let (trigger, targetHome) = try await resolveAutomation(id: id, home: home)
+        return automationDTO(trigger, in: targetHome)
+    }
+
     func setAutomationEnabled(id: String, home: String?, enabled: Bool) async throws -> AutomationDTO {
-        let homes = try await selectHomes(home)
-        guard let uuid = UUID(uuidString: id),
-              let targetHome = homes.first(where: { $0.triggers.contains { $0.uniqueIdentifier == uuid } }),
-              let trigger = targetHome.triggers.first(where: { $0.uniqueIdentifier == uuid }) else {
-            throw APIError.notFound("No automation with id \(id)")
-        }
+        let (trigger, targetHome) = try await resolveAutomation(id: id, home: home)
+        let uuid = trigger.uniqueIdentifier
         if automationEnabled[uuid] == nil { automationEnabled[uuid] = trigger.isEnabled }
         try await Self.withTimeout(Self.writeTimeout, "Updating '\(trigger.name)'") { @MainActor in
             try await trigger.enable(enabled)
+            self.refreshAttribution()
             self.publishAutomationChange(trigger, in: targetHome, origin: "write")
         }
         return automationDTO(trigger, in: targetHome)
@@ -204,6 +220,18 @@ final class HomeKitStore: NSObject, HomeBackend {
     }
 
     // MARK: - Selection
+
+    private func resolveAutomation(id: String, home: String?) async throws -> (HMTrigger, HMHome) {
+        let homes = try await selectHomes(home)
+        if let uuid = UUID(uuidString: id) {
+            for targetHome in homes {
+                if let trigger = targetHome.triggers.first(where: { $0.uniqueIdentifier == uuid }) {
+                    return (trigger, targetHome)
+                }
+            }
+        }
+        throw APIError.notFound("No automation with id \(id)")
+    }
 
     private func ready() async throws {
         let s = await status()
@@ -296,13 +324,17 @@ final class HomeKitStore: NSObject, HomeBackend {
         case .double(let v): NSNumber(value: v)
         case .string(let v): v
         }
+        let request = UUID()
+        rememberTarget(c, value: Self.json(value, format: c.metadata?.format), request: request, at: .now)
         do {
             try await Self.withTimeout(Self.writeTimeout, "Setting \(write.type) on \(found.accessory.name)") {
                 try await c.writeValue(value)
             }
         } catch let error as APIError {
+            attribution.discardRequest(request)
             throw error
         } catch {
+            attribution.discardRequest(request)
             throw APIError.deviceFailed("\(found.accessory.name) did not accept \(write.type): \(error.localizedDescription)")
         }
         Log.info("Set \(found.accessory.name).\(write.type)")
@@ -332,6 +364,18 @@ final class HomeKitStore: NSObject, HomeBackend {
 
     // MARK: - Events
 
+    private func rememberTarget(_ c: HMCharacteristic, value: JSONValue?, request: UUID, at now: ContinuousClock.Instant) {
+        guard let value else { return }
+        attribution.recordRequest(request, characteristic: c.uniqueIdentifier.uuidString, value: value,
+                                  by: RequestContext.caller, cause: RequestContext.cause, at: now)
+    }
+
+    private func refreshAttribution() {
+        attribution.replaceAutomations(manager.homes.flatMap { home in
+            home.triggers.filter(\.isEnabled).map { automationDTO($0, in: home) }
+        })
+    }
+
     /// Logs and streams a characteristic value. `origin` says where it came
     /// from (see `HomeEvent.origin`); writes and scenes are labelled with the
     /// token and cause of the request that made them.
@@ -346,13 +390,13 @@ final class HomeKitStore: NSObject, HomeBackend {
            let last = lastObserved[c.uniqueIdentifier], last.value == value, now - last.at < Self.duplicateWindow {
             return
         }
-        if let value {
+        if observed, let value {
             lastValues[c.uniqueIdentifier] = value
-            if observed { lastObserved[c.uniqueIdentifier] = (value, now) }
+            lastObserved[c.uniqueIdentifier] = (value, now)
         }
         lastRecorded[c.uniqueIdentifier] = now
         let fromRequest = origin == "write" || origin == "scene"
-        events.publish(HomeEvent(
+        var event = HomeEvent(
             type: "characteristic",
             home: home(of: accessory)?.name,
             accessoryId: accessory.uniqueIdentifier.uuidString,
@@ -366,7 +410,12 @@ final class HomeKitStore: NSObject, HomeBackend {
             by: fromRequest ? RequestContext.caller : nil,
             scene: scene,
             cause: fromRequest ? RequestContext.cause : nil
-        ))
+        )
+        let isActuator = service.serviceType != HMServiceTypeAccessoryInformation
+            && c.properties.contains(HMCharacteristicPropertyWritable)
+            && type != "name" && type != "configuredName" && type != "identify"
+        attribution.attribute(&event, isActuator: isActuator, at: now)
+        events.publish(event)
     }
 
     /// Logs (without streaming) an unchanged value when nothing about it has
@@ -666,7 +715,7 @@ final class HomeKitStore: NSObject, HomeBackend {
         case let event as HMDurationEvent:
             return AutomationEventDTO(type: .duration, duration: event.duration)
         default:
-            return AutomationEventDTO(type: .unknown, description: event.description)
+            return AutomationEventDTO(type: .unknown, description: event.description, class: NSStringFromClass(type(of: event)))
         }
     }
 
@@ -696,7 +745,9 @@ final class HomeKitStore: NSObject, HomeBackend {
     }
 
     private func automationActionDTO(_ action: HMAction) -> AutomationActionDTO {
-        guard let write = action as? HMCharacteristicWriteAction<NSCopying> else { return AutomationActionDTO(type: .unknown) }
+        guard let write = action as? HMCharacteristicWriteAction<NSCopying> else {
+            return AutomationActionDTO(type: .unknown, class: NSStringFromClass(type(of: action)))
+        }
         return AutomationActionDTO(
             type: .characteristicWrite, characteristic: automationCharacteristicDTO(write.characteristic),
             targetValue: Self.json(write.targetValue, format: write.characteristic.metadata?.format)
@@ -896,6 +947,7 @@ extension HomeKitStore: HMHomeManagerDelegate, HMHomeDelegate, HMAccessoryDelega
                 }
             }
             self.automationEnabled = self.automationEnabled.filter { triggerIds.contains($0.key) }
+            self.refreshAttribution()
             Log.info("HomeKit has \(manager.homes.count) home(s), \(manager.homes.reduce(0) { $0 + $1.accessories.count }) accessories")
             if first {
                 Task { await self.attach() }
@@ -928,15 +980,36 @@ extension HomeKitStore: HMHomeManagerDelegate, HMHomeDelegate, HMAccessoryDelega
     }
 
     nonisolated func home(_ home: HMHome, didAdd trigger: HMTrigger) {
-        Task { @MainActor in self.automationEnabled[trigger.uniqueIdentifier] = trigger.isEnabled }
+        Task { @MainActor in
+            self.automationEnabled[trigger.uniqueIdentifier] = trigger.isEnabled
+            self.refreshAttribution()
+        }
     }
 
     nonisolated func home(_ home: HMHome, didRemove trigger: HMTrigger) {
-        Task { @MainActor in self.automationEnabled.removeValue(forKey: trigger.uniqueIdentifier) }
+        Task { @MainActor in
+            self.automationEnabled.removeValue(forKey: trigger.uniqueIdentifier)
+            self.refreshAttribution()
+        }
     }
 
     nonisolated func home(_ home: HMHome, didUpdate trigger: HMTrigger) {
-        Task { @MainActor in self.publishAutomationChange(trigger, in: home, origin: "notification") }
+        Task { @MainActor in
+            self.refreshAttribution()
+            self.publishAutomationChange(trigger, in: home, origin: "notification")
+        }
+    }
+
+    nonisolated func home(_ home: HMHome, didUpdateNameFor trigger: HMTrigger) {
+        Task { @MainActor in self.refreshAttribution() }
+    }
+
+    nonisolated func home(_ home: HMHome, didUpdateActionsFor actionSet: HMActionSet) {
+        Task { @MainActor in self.refreshAttribution() }
+    }
+
+    nonisolated func home(_ home: HMHome, didRemove actionSet: HMActionSet) {
+        Task { @MainActor in self.refreshAttribution() }
     }
 
     nonisolated func accessoryDidUpdateName(_ accessory: HMAccessory) {

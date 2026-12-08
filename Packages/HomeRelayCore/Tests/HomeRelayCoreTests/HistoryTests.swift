@@ -128,6 +128,51 @@ final class HistoryFixture: @unchecked Sendable {
 }
 
 @Suite(.serialized) struct HistoryTests {
+    @Test func migratesExistingMonthAndPreservesAttributionAcrossArchiving() async throws {
+        let f = try HistoryFixture()
+        let rawDir = f.disk.appending(path: "history/raw")
+        try FileManager.default.createDirectory(at: rawDir, withIntermediateDirectories: true)
+        let raw = try SQLiteDB(path: rawDir.appending(path: "2026-10.sqlite").path)
+        try raw.exec("""
+            CREATE TABLE samples (
+                series_id INTEGER NOT NULL, ts_ms INTEGER NOT NULL, value REAL, value_text TEXT, origin INTEGER NOT NULL,
+                seq INTEGER NOT NULL, PRIMARY KEY (series_id, ts_ms, seq)) WITHOUT ROWID;
+            """)
+        try raw.run("INSERT INTO samples VALUES (1, ?, 0, NULL, 1, 0)", [.int(f.now - 1000)])
+
+        f.lamp(false)
+        await f.history.archive()
+        let legacy = try raw.prepare("SELECT via, actor, cause, automation_id FROM samples WHERE seq = 0")
+        #expect(try legacy.step())
+        #expect((0..<4).allSatisfy { legacy.isNull($0) })
+        #expect(try !legacy.step())
+
+        let reference = AutomationReference(id: "AUTO-1", name: "Hall motion lights")
+        let confirmation = f.hub.publish(HomeEvent(type: "characteristic", characteristicId: "C-ON", characteristic: "on",
+            value: .bool(true), origin: "poll", by: "controller", cause: "rule:hall", via: .homerelay))
+        let action = f.hub.publish(HomeEvent(type: "characteristic", characteristicId: "C-ON", characteristic: "on",
+            value: .bool(true), origin: "notification", via: .automation, attributedAutomation: reference))
+        f.log.flush()
+        let replay = await f.log.events(after: try #require(confirmation.seq) - 1)
+        #expect(replay == [confirmation, action])
+
+        let hot = try await f.history.query(["C-ON"], from: f.now - 1000, to: f.now + 1000, step: "raw")
+        await f.history.archive()
+        let cold = try await f.history.query(["C-ON"], from: f.now - 1000, to: f.now + 1000, step: "raw")
+        let points = try #require(cold.series.first?.points)
+        #expect(points == hot.series.first?.points)
+        #expect(points.map(\.via) == [nil, nil, .homerelay, .automation])
+        #expect(points.dropLast().last?.by == "controller")
+        #expect(points.dropLast().last?.cause == "rule:hall")
+        #expect(points.last?.automation == reference)
+
+        let actors = try raw.prepare("SELECT actor FROM samples WHERE via IS NOT NULL ORDER BY seq")
+        #expect(try actors.step())
+        #expect(actors.text(0) == "controller")
+        #expect(try actors.step())
+        #expect(actors.text(0) == reference.name)
+    }
+
     @Test func archivesToMonthlyFilesAndMarksTheLog() async throws {
         let f = try HistoryFixture()
         f.temperature(20)

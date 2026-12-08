@@ -87,10 +87,10 @@ Only Apple devices can control an Apple Home, and HomeKit accessories can't be s
 
 - **Live events.** A Server-Sent Events stream pushes every change: a light turned on, a door opened, a sensor tripped, a device going offline.
 - **Resumable.** Events are kept on disk for 14 days. Reconnect with the last number you saw and get what you missed, without duplicates.
-- **Long-term history.** Point it at a second disk and every value is kept: raw changes for 24 months, 5-minute summaries for 5 years, and hourly and daily ones for good (time-weighted averages, time on, time in each state). Times HomeRelay was off show as gaps in charts.
+- **Long-term history.** Point it at a second disk to keep raw changes for 60 months, 5-minute summaries for 5 years, and hourly and daily summaries for good (time-weighted averages, time on, time in each state). Times HomeRelay was off show as gaps in charts.
 - **States in the Home app.** Make your own switches and sensors ("Guest mode", "Laundry done") that clients and routines set, and pair them into Apple Home once as a HomeKit bridge, where Siri, scenes and Home automations can use them.
-- **Apple Home automations.** Read triggers and actions, then enable or disable an automation through the API.
-- **Who did what.** Every change says whether the device reported it, a scene ran it, or a client wrote it, and which token did.
+- **Apple Home automations.** Read any automation's triggers and actions, inspect the class of unfamiliar actions such as Shortcuts, and enable or disable an automation through the API.
+- **Who did what.** Live events and raw history can match a light or other actuator change to a HomeRelay client or Apple Home automation. Other actuator changes are marked as outside, where HomeKit can't distinguish the Home app, Siri or a physical switch.
 - **A token per device.** `control` or `read-only`, stored only as hashes. A dashboard can look but not touch.
 - **Bonjour discovery.** Advertised over Bonjour as `_homerelay._tcp`, so gadgets don't need a hard-coded IP.
 - **Easy on batteries.** Battery sensors are only woken when needed, and one dead device can't stall every request.

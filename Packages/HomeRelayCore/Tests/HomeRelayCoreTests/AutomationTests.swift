@@ -35,6 +35,20 @@ import Testing
         #expect(try await server.request("GET", path + "?enabled=yes").0 == 400)
     }
 
+    @Test func readsOneAutomationByIDWithAReadToken() async throws {
+        let server = try await TestServer()
+        let target = path + "/auto-2"
+        let (status, data) = try await server.request("GET", target + "?home=home-1", token: TestServer.read)
+        #expect(status == 200)
+        let automation = try JSONDecoder().decode(AutomationDTO.self, from: data)
+        #expect(automation.id == "AUTO-2")
+        #expect(automation.kind == .timer)
+        #expect(!automation.enabled)
+        #expect(try await server.request("GET", target, token: nil).0 == 401)
+        #expect(try await server.request("GET", target + "?home=Workshop", token: TestServer.read).0 == 404)
+        #expect(try await server.request("GET", path + "/missing", token: TestServer.read).0 == 404)
+    }
+
     @Test func onlyControlTokensCanDisableAndEnable() async throws {
         let server = try await TestServer()
         let target = path + "/auto-1"
@@ -92,7 +106,7 @@ import Testing
             id: "AUTO-1", name: "Warm studio", home: "Home", enabled: true, kind: .event,
             actionSets: [AutomationActionSetDTO(id: "SET-1", name: "Ventilate", type: "user", actions: [
                 AutomationActionDTO(type: .characteristicWrite, characteristic: reference, targetValue: .double(21.5)),
-                AutomationActionDTO(type: .unknown),
+                AutomationActionDTO(type: .unknown, class: "HMShortcutAction"),
             ])], events: [
                 AutomationEventDTO(type: .thresholdRange, characteristic: reference, min: 27.5),
                 AutomationEventDTO(type: .significantTime, significantEvent: "sunset", offset: DateComponents(minute: -15)),
@@ -101,7 +115,7 @@ import Testing
                     identifier: "Demo Region", notifyOnEntry: true, notifyOnExit: false, latitude: nil, longitude: nil, radius: nil
                 )),
                 AutomationEventDTO(type: .presence, userType: "homeUsers", presenceType: "firstEntry"),
-                AutomationEventDTO(type: .unknown, description: "New event type"),
+                AutomationEventDTO(type: .unknown, description: "New event type", class: "ExampleEvent"),
             ], endEvents: [AutomationEventDTO(type: .duration, duration: 120.5)],
             recurrences: [DateComponents(weekday: 2)], executeOnce: false,
             predicate: .object(["type": .string("and"), "predicates": .array([])])
@@ -119,7 +133,15 @@ import Testing
             Issue.record("Expected an action set with actions")
             return
         }
-        #expect(actions.last == .object(["type": .string("unknown")]))
+        #expect(actions.last == .object(["type": .string("unknown"), "class": .string("HMShortcutAction")]))
+        #expect(automation.events?.last?.class == "ExampleEvent")
+        guard case .array(let events)? = json["events"] else {
+            Issue.record("Expected an events array")
+            return
+        }
+        #expect(events.last == .object([
+            "type": .string("unknown"), "class": .string("ExampleEvent"), "description": .string("New event type"),
+        ]))
     }
 
     @Test func encodesTimerDateComponentsAndPredicateFallback() throws {

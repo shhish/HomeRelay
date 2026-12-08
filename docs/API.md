@@ -34,6 +34,7 @@ Wherever a path takes `{ref}`, use an id or a name:
 | GET | `/scenes` | read | Scenes as the Home app shows them |
 | POST | `/scenes/{ref}/run` | control | Run a scene |
 | GET | `/automations?home=&enabled=true` | read | Apple Home automations with their triggers and actions |
+| GET | `/automations/{id}?home=` | read | One Apple Home automation, with its triggers and actions |
 | POST | `/automations/{id}` | control | Set `{"enabled": false}` or `{"enabled": true}` and return the updated automation |
 | GET | `/events?accessory=ID,ID&since=SEQ` | read | Server-sent events stream of changes, resumable (see below) |
 | GET | `/events/stats?hours=24` | read | Event log size, position and event counts by type and origin over the window |
@@ -102,6 +103,8 @@ An unknown key returns `422` listing what the accessory can write.
 
 `GET /automations` lists every trigger that HomeKit exposes. Use `?home=` with a home id or name, `?enabled=true` for enabled automations or `?enabled=false` for disabled automations. The filters can be combined. An event trigger with an empty `events` array is included in the list.
 
+`GET /automations/{id}` returns one automation by its id, with a read or control token. Use `?home=` to narrow the lookup. An unknown id returns `404 not_found`.
+
 `POST /automations/{id}` takes the automation id from the list and a body such as `{"enabled": false}`. It requires a control token and returns one automation in the same shape as a list entry. `?home=` can narrow the lookup. An unknown id returns `404 not_found`. An invalid `enabled` filter or a body with missing, extra or non-boolean fields returns `400 bad_request`.
 
 ```json
@@ -165,9 +168,9 @@ An unknown key returns `422` listing what the accessory can write.
 - `lastFired` is ISO 8601 when HomeKit supplies a value, otherwise `null`. `kind` is `event`, `timer` or `other`. Timers have an ISO 8601 `fireDate` and may include a `timeZone` identifier and a `recurrence` object such as `{"day": 1}`.
 - Event triggers have `events`, `recurrences` and `executeOnce`. `endEvents` are present when configured and describe when HomeKit restores the previous state. Date components use fields such as `hour`, `minute` and `weekday` (1 is Sunday). When set, a component object's `timeZone` is an object with an `identifier` field.
 - `characteristic` events use the same friendly characteristic types and value encoding as accessories. A missing `triggerValue` means any change. `buttonEvent` values are numeric (0 single press, 1 double press, 2 long press). For `thresholdRange`, an absent `min` or `max` leaves that side unbounded.
-- `significantTime` has a `significantEvent` of `sunrise` or `sunset` and an optional `offset` in date components. `calendar` has `dateComponents`. `duration` is measured in seconds. `presence` has a `userType` (`currentUser`, `homeUsers`, `customUsers`) and a `presenceType` (`everyEntry`, `everyExit`, `firstEntry`, `lastExit`). A `location` event includes `region` when HomeKit supplies it, with `identifier`, `notifyOnEntry` and `notifyOnExit` and, for a circular region, `latitude`, `longitude` and `radius` in metres. Other events appear as `{"type":"unknown","description":"…"}`.
+- `significantTime` has a `significantEvent` of `sunrise` or `sunset` and an optional `offset` in date components. `calendar` has `dateComponents`. `duration` is measured in seconds. `presence` has a `userType` (`currentUser`, `homeUsers`, `customUsers`) and a `presenceType` (`everyEntry`, `everyExit`, `firstEntry`, `lastExit`). A `location` event includes `region` when HomeKit supplies it, with `identifier`, `notifyOnEntry` and `notifyOnExit` and, for a circular region, `latitude`, `longitude` and `radius` in metres. Other events include `type: "unknown"`, `class` (the Objective-C class name) and `description`.
 - `predicate` is present when HomeKit supplies a condition. `and`, `or` and `not` nodes have a `predicates` array. A `comparison` has an `operator` (`==`, `!=`, `<`, `<=`, `>`, `>=`) and `left` and `right` operands. Operands include `keyPath` (with `keyPath`), `constant`, `date`, `dateComponents` and `characteristic` (with `value`), `presence` (with event fields) and `now` (with optional additive `offset`). A `characteristic` condition pairs a `characteristic` reference with an `operator` and `value`. Conditions outside the structured form are returned as HomeKit's `predicateFormat` string.
-- Action set types are `wakeUp`, `sleep`, `homeArrival`, `homeDeparture`, `user` and `triggerOwned`. Unsupported actions appear as `{"type":"unknown"}`.
+- Action set types are `wakeUp`, `sleep`, `homeArrival`, `homeDeparture`, `user` and `triggerOwned`. Unsupported actions include their Objective-C class name, for example `{"type":"unknown","class":"HMShortcutAction"}`.
 
 ## Events
 
@@ -176,7 +179,7 @@ An unknown key returns `422` listing what the accessory can write.
 ```
 id: 4182
 event: characteristic
-data: {"accessory":"Floor Lamp","accessoryId":"6D3A…","characteristic":"on","characteristicId":"…","home":"Home","origin":"notification","room":"Bedroom","seq":4182,"serviceId":"…","ts":"2026-10-26T22:31:04.512-0400","type":"characteristic","value":false}
+data: {"accessory":"Floor Lamp","accessoryId":"6D3A…","characteristic":"on","characteristicId":"…","home":"Home","origin":"notification","room":"Bedroom","seq":4182,"serviceId":"…","ts":"2026-10-26T22:31:04.512-0400","type":"characteristic","value":false,"via":"outside"}
 
 id: 4183
 event: characteristic
@@ -194,6 +197,11 @@ data: {"type":"homes","seq":4185,…}
 - `characteristic` events come from HomeKit's change notifications, from HomeRelay's own writes and scene runs, and from the 30-second re-read for devices that don't send notifications. Vendor-defined (`custom.*`) values are not streamed.
 - `origin` says where a value came from: `notification` (the device reported it), `poll` (a re-read found a change), `write` or `scene` (HomeRelay set it, so `value` is what was requested; the device's own report follows as a `notification` if it sends one). Writes and scene runs also carry `by` (the token name) and, for scenes, `scene`. A notification repeating the previous value within 10 seconds is dropped as a duplicate, except button presses.
 - Send `X-HomeRelay-Cause: <id>` (up to 128 printable characters, no spaces) with a write or scene run, and the events it causes carry `cause: "<id>"`. A routine engine uses this to recognise its own actions.
+- Observed actuator changes (`notification` or `poll`) carry `via`. Sensor readings and periodic samples omit it.
+  - `homerelay` means a write or scene run targeted the same characteristic and value in the previous 10 seconds. The observation carries the request's `by` and `cause` when available.
+  - `automation` means an observation in the previous 5 seconds matched an enabled Apple Home automation's characteristic trigger, and the change matches a write action's characteristic and target value. The observation includes `automation: {"id": "…", "name": "…"}`. When several automations match, the most recently observed trigger wins.
+  - `outside` means no match was found. HomeKit doesn't identify the person or app that made an outside change. A physical switch looks the same as a change from the Home app, Siri or another controller.
+- Attribution uses timing and values. Polling or missed notifications can hide a trigger or change its observed order. The matcher uses characteristic events and visible write actions, so time and presence triggers, threshold ranges, end events and shortcut actions can be missed. It does not evaluate HomeKit predicates or confirm that the home hub executed an automation.
 - `homes` means accessories, rooms or scenes changed; fetch `/snapshot` again.
 - `automation` carries `home`, `automationId`, `automation` (the name) and `enabled` when HomeRelay observes a change in enabled state. `origin` is `write` for an API change or `notification` for a HomeKit update. API changes can include `by` and `cause`. These events are available on streams without an `accessory` filter.
 - A `: keepalive` comment line arrives every 15 s. If 45 s pass with nothing, reconnect.
@@ -237,11 +245,12 @@ With a history directory set up (`scripts/history-setup`), HomeRelay keeps every
 - **Series:** one per characteristic. `GET /history/series` lists them with a numeric `id`; anywhere a series is asked for, its `id` or the characteristic id works. `kind` is `numeric` (temperature, brightness), `binary` (motion, contact, on), `enum` (lock state, door state, modes) or `text`.
 - **`GET /history?series=ID,ID&from=&to=&step=`**: `from`/`to` are epoch milliseconds or ISO 8601 (defaults: the last 24 hours). `step` is `raw`, `5m`, `1h`, `1d` or `auto` (the finest that stays under about 2,000 points; raw up to 6 hours). Up to 20 series.
   - `raw` returns `points`: `{"t": ms, "value": 21.5, "origin": "notification"}` (`text` instead of `value` for text series). Values from the last minute, not yet archived, are included and merged by event sequence, including distinct events with identical timestamps and values. Responses contain at most 10,000 points per series and set `truncated: true` when more exist; database reads are bounded too. State origins `bridge` and `reset` are preserved.
+  - Raw points preserve `via`, `by`, `cause` and `automation` when available, using the event shapes above. Raw rows archived before attribution omit those fields. Rollups summarize values across all sources.
   - Other steps return one entry in `buckets` per bucket from `from` to `to`: `n` (values recorded in it), `coverage` (seconds the value was known), `mean` (time-weighted), `min`, `max`, `last`, `lastMs`, `transitions`, plus `on` (seconds on) for binary and `states` (`{"0": 3600, "1": 120}`, seconds per state) for enum series. A value holds until the next one, so a quiet bucket still has a `mean`, with `n: 0`.
   - 5-minute and hourly buckets align to UTC; daily buckets start at local midnight.
   - `gaps` lists `[start, end]` ms ranges when HomeRelay wasn't running. Values don't carry across a gap.
 - **`GET /history/summary?series=ID&window=1h`**: the same summary fields over the last `window` (`90s`, `15m`, `1h`, `7d`; at most `14d`), plus `current` and `since`. For conditions such as "the garage has been open for 10 minutes" (`summary.on` ≥ 600) or "the average temperature over the last hour".
-- **Kept:** raw values 24 months, 5-minute buckets 5 years, hourly and daily buckets forever. A raw month is removed only after its hourly buckets account for every value in it and a backup copy exists.
+- **Kept.** Raw values are kept for 60 months, 5-minute buckets for 5 years, and hourly and daily buckets forever. A raw month is removed only after its hourly buckets account for every value in it and a backup copy exists.
 - `503 history_unavailable` means the history disk isn't available right now. Values wait in the event log while capacity permits; the hot-log cap and a persistently failing disk can cause loss as described above. History times outside years 1–9999 and overflowing duration inputs return `400`.
 
 ## Examples

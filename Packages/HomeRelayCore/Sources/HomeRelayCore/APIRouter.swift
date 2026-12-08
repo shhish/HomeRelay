@@ -151,6 +151,8 @@ public struct APIRouter: Sendable {
             default: throw APIError.badRequest("enabled must be true or false")
             }
             return try json(await backend.automations(home: home, enabled: enabled))
+        case ("GET", 2, "automations"):
+            return try json(await backend.automation(id: rest[1], home: home))
         case ("POST", 2, "automations"):
             try requireControl(token)
             let body = try decodeObject(request.body)

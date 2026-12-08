@@ -322,12 +322,13 @@ public struct AutomationEventDTO: Codable, Sendable, Equatable {
     public var presenceType: String?
     public var duration: Double?
     public var description: String?
+    public var `class`: String?
 
     public init(
         type: Kind, characteristic: AutomationCharacteristicDTO? = nil, triggerValue: JSONValue? = nil,
         min: Double? = nil, max: Double? = nil, significantEvent: String? = nil, offset: DateComponents? = nil,
         dateComponents: DateComponents? = nil, region: Region? = nil, userType: String? = nil, presenceType: String? = nil,
-        duration: Double? = nil, description: String? = nil
+        duration: Double? = nil, description: String? = nil, class: String? = nil
     ) {
         self.type = type
         self.characteristic = characteristic
@@ -342,6 +343,7 @@ public struct AutomationEventDTO: Codable, Sendable, Equatable {
         self.presenceType = presenceType
         self.duration = duration
         self.description = description
+        self.class = `class`
     }
 }
 
@@ -365,11 +367,13 @@ public struct AutomationActionDTO: Codable, Sendable, Equatable {
     public var type: Kind
     public var characteristic: AutomationCharacteristicDTO?
     public var targetValue: JSONValue?
+    public var `class`: String?
 
-    public init(type: Kind, characteristic: AutomationCharacteristicDTO? = nil, targetValue: JSONValue? = nil) {
+    public init(type: Kind, characteristic: AutomationCharacteristicDTO? = nil, targetValue: JSONValue? = nil, class: String? = nil) {
         self.type = type
         self.characteristic = characteristic
         self.targetValue = targetValue
+        self.class = `class`
     }
 }
 
@@ -389,8 +393,50 @@ public struct HomeDTO: Codable, Sendable, Equatable {
     }
 }
 
+public enum ChangeVia: String, Codable, Sendable {
+    case homerelay, automation, outside
+}
+
+public struct AutomationReference: Codable, Sendable, Equatable {
+    public var id: String
+    public var name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
 /// A change pushed to `/api/v1/events` subscribers.
 public struct HomeEvent: Codable, Sendable, Equatable {
+    private enum AutomationValue: Codable, Sendable, Equatable {
+        case name(String)
+        case attribution(AutomationReference)
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let name = try? value.decode(String.self) {
+                self = .name(name)
+            } else {
+                self = .attribution(try value.decode(AutomationReference.self))
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var value = encoder.singleValueContainer()
+            switch self {
+            case .name(let name): try value.encode(name)
+            case .attribution(let reference): try value.encode(reference)
+            }
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, home, accessoryId, accessory, room, serviceId, characteristicId, characteristic, value, reachable
+        case automationId, enabled, ts, seq, origin, via, by, scene, cause
+        case automationValue = "automation"
+    }
+
     /// `characteristic`, `reachability`, `automation` or `homes`. (`gap` frames use a separate shape.)
     public var type: String
     public var home: String?
@@ -403,7 +449,17 @@ public struct HomeEvent: Codable, Sendable, Equatable {
     public var value: JSONValue?
     public var reachable: Bool?
     public var automationId: String?
-    public var automation: String?
+    private var automationValue: AutomationValue?
+    /// Name on an automation enabled-state event. This keeps the existing wire shape.
+    public var automation: String? {
+        get { if case .name(let name) = automationValue { name } else { nil } }
+        set { automationValue = newValue.map(AutomationValue.name) }
+    }
+    /// Automation reference on an attributed characteristic observation.
+    public var attributedAutomation: AutomationReference? {
+        get { if case .attribution(let reference) = automationValue { reference } else { nil } }
+        set { automationValue = newValue.map(AutomationValue.attribution) }
+    }
     public var enabled: Bool?
     public var ts: String
     /// Position in the event log, increasing across restarts. Absent when the log is off.
@@ -413,7 +469,8 @@ public struct HomeEvent: Codable, Sendable, Equatable {
     /// (HomeRelay set it; the value is what was requested), or `sample` (a
     /// periodic record of an unchanged value, kept in the log but not streamed).
     public var origin: String?
-    /// Token name behind a `write` or `scene`.
+    public var via: ChangeVia?
+    /// Token name behind a `write`, `scene` or matching observation.
     public var by: String?
     /// Scene name, for `origin: scene`.
     public var scene: String?
@@ -425,7 +482,8 @@ public struct HomeEvent: Codable, Sendable, Equatable {
         room: String? = nil, serviceId: String? = nil, characteristicId: String? = nil,
         characteristic: String? = nil, value: JSONValue? = nil, reachable: Bool? = nil, ts: String = HomeEvent.now(),
         origin: String? = nil, by: String? = nil, scene: String? = nil, cause: String? = nil,
-        automationId: String? = nil, automation: String? = nil, enabled: Bool? = nil
+        automationId: String? = nil, automation: String? = nil, enabled: Bool? = nil,
+        via: ChangeVia? = nil, attributedAutomation: AutomationReference? = nil
     ) {
         self.type = type
         self.home = home
@@ -438,10 +496,11 @@ public struct HomeEvent: Codable, Sendable, Equatable {
         self.value = value
         self.reachable = reachable
         self.automationId = automationId
-        self.automation = automation
+        self.automationValue = attributedAutomation.map(AutomationValue.attribution) ?? automation.map(AutomationValue.name)
         self.enabled = enabled
         self.ts = ts
         self.origin = origin
+        self.via = via
         self.by = by
         self.scene = scene
         self.cause = cause
