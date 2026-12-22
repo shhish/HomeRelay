@@ -1,0 +1,24 @@
+# Every commit on main goes public as written, so check identities, content and subjects on the PR.
+name: Check before publishing
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: check-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: oss-publish
+    timeout-minutes: 5
+    steps:
+      - uses: https://gitea.com/actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: |
+          "$HOME/.local/bin/oss-publish" lint-range origin/main HEAD
+          "$HOME/.local/bin/oss-publish" check-range origin/main HEAD
+          "$HOME/.local/bin/oss-publish" check-tree HEAD
