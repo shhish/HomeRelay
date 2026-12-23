@@ -37,6 +37,9 @@ final class HomeKitStore: NSObject, HomeBackend {
     /// Characteristics whose notification registration failed, and when to try again.
     private var notifyBackoff: [UUID: ContinuousClock.Instant] = [:]
     private static let notifyRetryAfter: Duration = .seconds(1_800)
+    /// Notices when HomeKit still says notifications are on but none arrive.
+    private var watch = NotificationWatch()
+    private var renewing = false
     private var pollTask: Task<Void, Never>?
     private var pollCount = 0
     /// Values whose last read failed or timed out, and when to try again. Keeps
@@ -624,6 +627,13 @@ final class HomeKitStore: NSObject, HomeBackend {
             lastObserved[c.uniqueIdentifier] = (value, now)
         }
         lastRecorded[c.uniqueIdentifier] = now
+        if origin == "notification" {
+            watch.notified(c.uniqueIdentifier, at: now)
+        } else if origin == "poll", NotificationWatch.sensorTypes.contains(type), c.isNotificationEnabled,
+                  watch.polledChange(c.uniqueIdentifier, at: now) {
+            Log.info("\(accessory.name) \(type) changed without a notification; renewing all registrations")
+            Task { await self.renewNotifications() }
+        }
         let fromRequest = origin == "write" || origin == "scene"
         var event = HomeEvent(
             type: "characteristic",
@@ -756,6 +766,31 @@ final class HomeKitStore: NSObject, HomeBackend {
                 + (failed > 0 ? "; \(failed) refused or timed out, retried in 30 minutes" : ""))
         }
         lastRefused = failed
+    }
+
+    /// Turns every enabled registration off and on again. After a home hub
+    /// restarts or another takes over, HomeKit can keep reporting registrations
+    /// as enabled while nothing is delivered, and `attach` trusts that flag.
+    private func renewNotifications() async {
+        guard !renewing else { return }
+        renewing = true
+        defer { renewing = false }
+        let stale = manager.homes.flatMap(\.accessories).filter(\.isReachable).flatMap(\.services)
+            .flatMap(\.characteristics).filter { $0.isNotificationEnabled && !enabling.contains($0.uniqueIdentifier) }
+        for batch in stride(from: 0, to: stale.count, by: 16).map({ Array(stale[$0..<min($0 + 16, stale.count)]) }) {
+            await withTaskGroup(of: Void.self) { group in
+                for c in batch {
+                    group.addTask {
+                        try? await Self.withTimeout(Self.readTimeout, "Disabling notifications") {
+                            try await c.enableNotification(false)
+                        }
+                    }
+                }
+            }
+            // Back on before the next batch, so each sensor is only silent for a moment.
+            await attach()
+        }
+        Log.info("Renewed change notifications on \(stale.count) characteristics")
     }
 
     /// Fallback for devices that do not send notifications: re-read on a slow
@@ -1249,6 +1284,13 @@ extension HomeKitStore: HMHomeManagerDelegate, HMHomeDelegate, HMAccessoryDelega
 
     nonisolated func home(_ home: HMHome, didRemove actionSet: HMActionSet) {
         Task { @MainActor in self.refreshAttribution() }
+    }
+
+    nonisolated func home(_ home: HMHome, didUpdate homeHubState: HMHomeHubState) {
+        Task { @MainActor in
+            Log.info("\(home.name): home hub state is now \(homeHubState.rawValue)")
+            if homeHubState == .connected { await self.renewNotifications() }
+        }
     }
 
     nonisolated func accessoryDidUpdateName(_ accessory: HMAccessory) {
