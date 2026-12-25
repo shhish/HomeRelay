@@ -2,21 +2,20 @@
 
 # HomeRelay
 
-**Your Apple Home, as a local API anything can talk to.**
-
-An ESP32 on your desk, a Raspberry Pi, a dashboard, a shell script: none of them can speak HomeKit.<br/>
-HomeRelay runs on an always-on Mac and lets them read and control every light, lock, sensor and scene in your Home app.
+**Lets other things on your network use Apple Home.**
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Swift](https://img.shields.io/badge/Swift-F05138?style=flat-square&logo=swift&logoColor=white)
 ![macOS 26+](https://img.shields.io/badge/macOS-26+-000000?style=flat-square&logo=apple&logoColor=white)
 ![REST + SSE](https://img.shields.io/badge/API-REST_+_live_events-2ea44f?style=flat-square)
 
-[What you can do](#what-you-can-do) · [Devices](#every-device-in-your-home-app) · [How it works](#how-it-works) · [Setup](#setup) · [API reference](docs/API.md)
+[What you can do](#what-you-can-do) · [Devices](#devices) · [How it works](#how-it-works) · [Setup](#setup) · [API reference](docs/API.md)
 
 </div>
 
----
+I wanted my lights on a small round screen on my desk. Apple Home only talks to Apple devices, and that screen isn't one. Neither is a Raspberry Pi, a dashboard or an AI agent.
+
+But my Mac mini is an Apple device, and it's always on. So it does the talking for everyone else. Anything on the network that can open a web address can read the home and change it, as long as I've given it a key.
 
 ## What you can do
 
@@ -37,7 +36,7 @@ A few more:
 | Run "Good Night" | `POST /scenes/Good Night/run` |
 | Is the front door locked? | `GET /accessories/Front Door` → `"lockState": 1` |
 | Set the thermostat to 21 °C | `POST /accessories/Thermostat` `{"targetTemperature": 21}` |
-| Tell me the moment anything changes | `GET /events` (a live stream) |
+| Tell me when anything changes | `GET /events` (a live stream) |
 | What happened while I was offline? | `GET /events?since=4182` (replays the last 14 days) |
 | How warm was the office this week? | `GET /history?series=…&from=2026-11-01` (charts-ready, years back) |
 | Show "Guest mode" as a switch in the Home app | `POST /states` `{"name": "Guest mode"}` (with the HomeKit bridge on) |
@@ -45,9 +44,9 @@ A few more:
 
 Use the names from the Home app (URL-encoded, and `Bedroom/Lamp` if two rooms both have one), or ids that never change.
 
-## Every device in your Home app
+## Devices
 
-If it shows up in the Home app, HomeRelay can see it, whether it's native HomeKit, **Matter**, **Thread**, Wi-Fi, a **Hue** bridge or something brought in through **Homebridge**.
+If it shows up in the Home app, HomeRelay can see it. That includes Matter, Thread, a Hue bridge and things brought in through Homebridge.
 
 ![Apple Home](https://img.shields.io/badge/Apple_Home-000000?style=flat-square&logo=apple&logoColor=white)
 ![Matter](https://img.shields.io/badge/Matter-4B5563?style=flat-square)
@@ -59,14 +58,14 @@ If it shows up in the Home app, HomeRelay can see it, whether it's native HomeKi
 
 | Kind | What you can read and change |
 | --- | --- |
-| 💡 Lights | on/off, brightness, colour, colour temperature |
-| 🔌 Outlets & switches | on/off, in-use, stateless buttons |
-| 🌡️ Climate | thermostats, heaters and AC, fans, air purifiers, humidifiers |
-| 🔒 Security | locks, garage doors, security systems, doorbells |
-| 🪟 Doors & blinds | doors, windows, window coverings, valves |
-| 📡 Sensors | motion, occupancy, contact, temperature, humidity, light, leak, smoke, air quality, battery |
-| 📺 Entertainment | TVs and speakers |
-| 🎬 Scenes | everything you've set up in the Home app |
+| Lights | on/off, brightness, colour, colour temperature |
+| Outlets & switches | on/off, in-use, stateless buttons |
+| Climate | thermostats, heaters and AC, fans, air purifiers, humidifiers |
+| Security | locks, garage doors, security systems, doorbells |
+| Doors & blinds | doors, windows, window coverings, valves |
+| Sensors | motion, occupancy, contact, temperature, humidity, light, leak, smoke, air quality, battery |
+| Entertainment | TVs and speakers |
+| Scenes | everything you've set up in the Home app |
 
 Values are made to fit: `"on"`, `1` and `true` all work, and a brightness of 150 becomes 100. Turning a light on happens before changing its brightness, and turning it off happens last, so lights don't flicker back on.
 
@@ -81,9 +80,9 @@ Values are made to fit: `"on"`, `1` and `true` all work, and a brightness of 150
 
 Every client talks plain HTTP with its own token: REST to read and change things, and a live event stream to hear about changes.
 
-Only Apple devices can control an Apple Home, and HomeKit accessories can't be shared with anything else. So a Mac that stays on, signed in to your Home, does it on everyone else's behalf.
+It works the other way too. When a light changes, for whatever reason, HomeRelay tells everything that's connected.
 
-## What you get
+## Other things it does
 
 - **Live events.** A Server-Sent Events stream pushes every change: a light turned on, a door opened, a sensor tripped, a device going offline.
 - **Resumable.** Events are kept on disk for 14 days. Reconnect with the last number you saw and get what you missed, without duplicates.
@@ -173,7 +172,7 @@ cd Packages/HomeRelayCore && swift test
 
 ## Related projects
 
-- **[Orb](https://github.com/shhish/orb)**: a round ESP32 display that shows your rooms and runs scenes through HomeRelay.
-- **[Switchboard](https://github.com/shhish/switchboard)**: gives AI agents (Claude, Codex, ChatGPT) Apple Home tools through HomeRelay, with approvals for locks and garage doors.
+- **[Orb](https://github.com/shhish/orb)**: the round screen I made this for.
+- **[Switchboard](https://github.com/shhish/switchboard)**: how my AI agents get to it. It asks me before unlocking a door.
 
 Issues and pull requests are welcome. The repo is mirrored from a private Gitea, so merged PRs come back with the next sync. MIT licensed, see [LICENSE](LICENSE).
